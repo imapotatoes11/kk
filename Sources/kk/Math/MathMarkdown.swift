@@ -66,29 +66,62 @@ enum MathMarkdown {
         var output = ""
         var cursor = markdown.startIndex
         for segment in segments {
+            guard segment.range.lowerBound >= cursor else { continue }
             output += markdown[cursor..<segment.range.lowerBound]
-            output += replacement(for: segment, in: markdown)
-            cursor = segment.range.upperBound
+            let (text, end) = replacement(for: segment, in: markdown)
+            output += text
+            cursor = end
         }
         output += markdown[cursor...]
         return output
     }
 
-    private static func replacement(for segment: Segment, in markdown: String) -> String {
+    /// The text replacing `segment`, and where the Markdown after it resumes.
+    private static func replacement(for segment: Segment, in markdown: String) -> (String, String.Index) {
         let source = String(markdown[segment.range])
         let body = String(markdown[segment.bodyRange])
         let rendered = render(body, display: segment.display)
         guard rendered.error != nil else {
             var latex = rendered.latex
-            if !segment.display {
-                // Inline math must stay on one line without edge spaces to remain math.
-                latex = latex.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
+            if segment.bare { return ("$$" + latex + "$$", segment.range.upperBound) }
+            guard !segment.display else { return (segment.open + latex + segment.close, segment.range.upperBound) }
+            // Inline math must stay on one line without edge spaces to remain math.
+            latex = latex.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
+            // Simple math becomes text that wraps with its sentence (see InlineMathText).
+            if let text = InlineMathText.markdown(latex) { return (text, segment.range.upperBound) }
+            // MarkdownView places an equation and the text after it as separate boxes, so a
+            // period after an equation can land alone at the start of the next line. Keep a
+            // closing punctuation mark with the equation instead.
+            var end = segment.range.upperBound
+            if end < markdown.endIndex, ".,;!?".contains(markdown[end]) {
+                let next = markdown.index(after: end)
+                if next == markdown.endIndex || markdown[next].isWhitespace || "\"'”’)*_".contains(markdown[next]) {
+                    latex += String(markdown[end])
+                    end = next
+                }
             }
-            if segment.bare { return "$$" + latex + "$$" }
-            return segment.open + latex + segment.close
+            let math = segment.open + latex + segment.close
+            // In a paragraph that also has bold, italics, or links, MarkdownView nests the text
+            // around an equation in a separate flow box, which always starts a new line. Empty-
+            // looking emphasis makes the equation its own inline node so the paragraph stays one
+            // flow. Only added where CommonMark is sure to read it as emphasis.
+            let before = segment.range.lowerBound == markdown.startIndex ? nil : markdown[markdown.index(before: segment.range.lowerBound)]
+            let after = end == markdown.endIndex ? nil : markdown[end]
+            guard emphasisBoundary(before), emphasisBoundary(after) else { return (math, end) }
+            return ("*" + math + "*", end)
         }
-        if segment.display, let block = codeBlock(source, replacing: segment.range, in: markdown) { return block }
-        return inlineCode(source)
+        let end = segment.range.upperBound
+        if segment.display, let block = codeBlock(source, replacing: segment.range, in: markdown) { return (block, end) }
+        return (inlineCode(source), end)
+    }
+
+    /// Whether `*` next to an equation can only open or close emphasis on this side. Matches
+    /// CommonMark's flanking rules: whitespace, Unicode punctuation, or ASCII symbols. Non-ASCII
+    /// symbols such as ° or × count as letters there, so they'd leave a stray `*`.
+    private static func emphasisBoundary(_ character: Character?) -> Bool {
+        guard let character else { return true }
+        if "*_\\`$".contains(character) { return false }
+        return character.isWhitespace || character.isPunctuation || (character.isASCII && character.isSymbol)
     }
 
     /// A fenced block in place of display math that fills its lines, keeping list indentation.

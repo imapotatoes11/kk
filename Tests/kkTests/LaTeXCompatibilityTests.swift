@@ -214,9 +214,9 @@ final class MathMarkdownTests: XCTestCase {
 
     @MainActor
     func testRenderableRewritesMathAndLeavesTheRestAlone() {
-        let markdown = "It costs $5 and $10. So $n \\equiv 1 \\pmod{10}$ and\n\n\\begin{align*} a &= b \\end{align*}\n\n`\\pmod` in code."
+        let markdown = "It costs $5 and $10. So $\\frac{n}{2} \\equiv 1 \\pmod{10}$ and\n\n\\begin{align*} a &= b \\end{align*}\n\n`\\pmod` in code."
         XCTAssertEqual(MathMarkdown.renderable(markdown),
-                       "It costs $5 and $10. So $n \\equiv 1 \\>\\>(\\mathrm{mod}\\;10)$ and\n\n$$\\begin{aligned}a & = b\\end{aligned}$$\n\n`\\pmod` in code.")
+                       "It costs $5 and $10. So *$\\frac{n}{2} \\equiv 1 \\>\\>(\\mathrm{mod}\\;10)$* and\n\n$$\\begin{aligned}a & = b\\end{aligned}$$\n\n`\\pmod` in code.")
     }
 
     @MainActor
@@ -247,7 +247,7 @@ final class MathMarkdownTests: XCTestCase {
     @MainActor
     func testAnswerViewRendersRewrittenMath() async throws {
         _ = NSApplication.shared
-        let host = NSHostingView(rootView: ResponseView(markdown: "So $n \\equiv 1 \\pmod{10}$.\n\n$$\\dfrac{a}{b} \\implies \\operatorname{rank}(A) \\leqslant n$$", isStreaming: false, textSize: 14)
+        let host = NSHostingView(rootView: ResponseView(markdown: "So $\\frac{n}{2} \\equiv 1 \\pmod{10}$.\n\n$$\\dfrac{a}{b} \\implies \\operatorname{rank}(A) \\leqslant n$$", isStreaming: false, textSize: 14)
             .frame(width: 360).background(Color(nsColor: .windowBackgroundColor)))
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 300), styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -390,5 +390,49 @@ private final class MathProtocol: URLProtocol, @unchecked Sendable {
             data.append(buffer, count: count)
         }
         return String(decoding: data, as: UTF8.self)
+    }
+}
+
+final class InlineMathTextTests: XCTestCase {
+    @MainActor
+    func testSimpleInlineMathBecomesText() {
+        func text(_ latex: String) -> String? { InlineMathText.markdown(LaTeXCompatibility.equation(latex, display: false)) }
+        XCTAssertEqual(text("p"), "𝑝")
+        XCTAssertEqual(text("b \\in (a-\\delta, a+\\delta)"), "𝑏 ∈ (𝑎 − 𝛿, 𝑎 \\+ 𝛿)")
+        XCTAssertEqual(text("f'(a) \\in \\mathbb{R}"), "𝑓′(𝑎) ∈ ℝ")
+        XCTAssertEqual(text("x_1^2 - 1"), "𝑥₁² − 1")
+        XCTAssertEqual(text("-x"), "−𝑥")
+        XCTAssertEqual(text("\\sin^2 x"), "sin² 𝑥")
+        XCTAssertEqual(text("90^\\circ"), "90°")
+        XCTAssertEqual(text("\\sqrt{2}"), "√2")
+        XCTAssertEqual(text("|x| < 1"), "\\|𝑥\\| \\< 1")
+        XCTAssertEqual(text("\\Delta h"), "Δℎ")
+        XCTAssertEqual(text("x > 0,\\text{ so } y"), "𝑥 \\> 0, so 𝑦", "Text spaces don't double up")
+        XCTAssertEqual(text("\\operatorname{span}(S)"), "span(𝑆)", "No hidden word joiner")
+        XCTAssertNil(text("A^{\\circ_1}"), "Scripts on a degree sign aren't dropped")
+        XCTAssertNil(text("[0, 1)"), "Brackets stay math so they can't break links")
+    }
+
+    @MainActor
+    func testStackedOrUnwritableMathStaysMath() {
+        for latex in ["\\frac{1}{2}", "\\sqrt{f(b)}", "\\lim_{x \\to 0} x", "\\sum_{k=1}^n k", "\\hat{x}", "e^{x^2}", "a_{ij}",
+                      "\\mathcal{L}", "\\begin{pmatrix} a \\end{pmatrix}", "\\overline{z}"] {
+            XCTAssertNil(InlineMathText.markdown(LaTeXCompatibility.equation(latex, display: false)), latex)
+        }
+    }
+
+    @MainActor
+    func testRenderableKeepsEquationsInTheirSentence() {
+        XCTAssertEqual(MathMarkdown.renderable("Let $x \\ge 0$, so"), "Let 𝑥 ≥ 0, so")
+        // Display math and math that can't be text are unchanged apart from layout helpers.
+        XCTAssertEqual(MathMarkdown.renderable("$$x$$"), "$$x$$")
+        XCTAssertEqual(MathMarkdown.renderable("Thus $\\frac{1}{2}$. Then"), "Thus *$\\frac{1}{2}.$* Then")
+        XCTAssertEqual(MathMarkdown.renderable("**$\\frac{1}{2}$**"), "**$\\frac{1}{2}$**")
+        XCTAssertEqual(MathMarkdown.renderable("$\\frac{1}{2}$th"), "$\\frac{1}{2}$th")
+        XCTAssertEqual(MathMarkdown.renderable("a$\\frac{1}{2}$ b"), "a$\\frac{1}{2}$ b")
+        // CommonMark treats non-ASCII symbols like ° and × as letters, so no emphasis there.
+        XCTAssertEqual(MathMarkdown.renderable("is $\\frac{\\pi}{2}$° here"), "is $\\frac{\\pi}{2}$° here")
+        XCTAssertEqual(MathMarkdown.renderable("2×$\\frac{1}{2}$ here"), "2×$\\frac{1}{2}$ here")
+        XCTAssertEqual(MathMarkdown.renderable("[See $x \\in [0, 1)$](https://example.com)"), "[See *$x \\in [0, 1)$*](https://example.com)")
     }
 }

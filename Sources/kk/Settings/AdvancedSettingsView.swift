@@ -106,6 +106,15 @@ struct AdvancedSettingsView: View {
             }
 
             Section {
+                Toggle("Remove custom instructions character limit", isOn: $preferences.unlimitedCustomInstructions)
+                CustomInstructionsLimitWarning(preferences: preferences)
+            } header: {
+                Text("Experimental")
+            } footer: {
+                Text("Lets custom instructions in Inference grow past \(KKCopy.customInstructionsLimit.formatted()) characters. They're sent with every question and follow-up, so long instructions add cost and latency and use up the model's context. Turning the limit back on never cuts longer instructions; they're sent in full until you shorten them.")
+            }
+
+            Section {
                 Toggle("Copy multi-turn chats on dismiss", isOn: $preferences.copyChatOnDismiss)
                 Toggle("Confirm before dismissing multi-turn chats", isOn: $preferences.confirmDismissChat)
             } header: {

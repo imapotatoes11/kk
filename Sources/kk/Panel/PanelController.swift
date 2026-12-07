@@ -35,6 +35,7 @@ final class PanelController: NSObject, NSWindowDelegate {
     /// The window the user was working in when kk opened. Blank-space placement avoids it.
     var avoidedWindowFrame: CGRect?
     private var placementTask: Task<Void, Never>?
+    let earlyTyping = EarlyTypingBuffer()
     private var placementID = UUID()
     private let placementCapture: @Sendable (CGDirectDisplayID?) async throws -> CGImage
     var onDismiss: (() -> Void)?
@@ -82,6 +83,8 @@ final class PanelController: NSObject, NSWindowDelegate {
         lastPopupSize = preferences.popupSize
 
         let panel = panel ?? makePanel()
+        // Keep keys typed while the question field is still being created and placed.
+        earlyTyping.begin(for: panel)
         applyWindowAppearance()
         let hostingView = PanelHostingView(rootView: rootView)
         hostingView.sizingOptions = []
@@ -103,6 +106,7 @@ final class PanelController: NSObject, NSWindowDelegate {
     }
 
     func hide() {
+        earlyTyping.end()
         cancelPlacement()
         blankPlacement = nil
         endDrag(restoreLayout: false)
@@ -446,6 +450,7 @@ final class PanelController: NSObject, NSWindowDelegate {
             return true
         }
         panel.onEscape = { [weak self] in self?.onDismiss?() }
+        panel.onPromptFocus = { [weak self] in self?.earlyTyping.promptDidFocus() }
         panel.onBeginDrag = { [weak self] in self?.beginDrag() }
         panel.onDragFrame = { [weak self] frame, cursor in self?.drag(to: frame, cursor: cursor) }
         panel.onEndDrag = { [weak self] in self?.endDrag() }

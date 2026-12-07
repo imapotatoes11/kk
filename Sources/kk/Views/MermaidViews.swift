@@ -86,12 +86,7 @@ struct MermaidBlockView: View {
     private var result: MermaidRenderResult? { rendered?.key == key ? rendered?.result : nil }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            content
-            if showSource, case .diagram = result {
-                DefaultCodeBlockStyle().makeBody(configuration: configuration)
-            }
-        }
+        content
         .frame(maxWidth: .infinity, alignment: .leading)
         .task(id: RenderRequest(key: key, theme: theme, enabled: canRender)) {
             guard canRender else { return }
@@ -119,52 +114,77 @@ struct MermaidBlockView: View {
     }
 
     private func diagram(svg: String, size: CGSize) -> some View {
-        let layout = Self.layout(natural: size, available: max(80, availableWidth - 24), textSize: textSize)
-        return card {
-            if layout.scrolls {
-                ScrollView(.horizontal) {
-                    MermaidWebView(svg: svg, handle: handle)
-                        .frame(width: layout.size.width, height: layout.size.height)
-                }
-                .scrollIndicators(.automatic)
-                .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.x } action: { _, offset in
-                    if abs(offset) > 1 && !scrolledSideways { scrolledSideways = true }
-                }
-                .frame(height: layout.size.height + 12)
-                .overlay(alignment: .bottom) {
-                    if showsScrollHint {
-                        ScrollHint(contentWidth: layout.size.width).transition(.opacity)
-                    }
-                }
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: scrolledSideways)
+        card {
+            if showSource {
+                sourceView
             } else {
-                // Flexible rather than fixed, so a narrower window shrinks the diagram instead of
-                // the diagram holding the window's content wide (its width is measured from here).
-                MermaidWebView(svg: svg, handle: handle)
-                    .aspectRatio(size.width / size.height, contentMode: .fit)
-                    .frame(maxWidth: layout.size.width)
-                    .frame(maxWidth: .infinity)
+                rendered(svg: svg, size: size)
             }
         }
         .overlay(alignment: .topTrailing) {
-            if hovering { toolbar(svg: svg, size: size).padding(6).transition(.opacity) }
+            if hovering { toolbar.padding(6).transition(.opacity) }
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)
         .onHover { hovering = $0 }
         .contentShape(RoundedRectangle(cornerRadius: 12))
-        .onTapGesture { expanded = true }
+        // Clicking the diagram enlarges it; the source stays selectable instead.
+        .gesture(TapGesture().onEnded { expanded = true }, isEnabled: !showSource)
         .popover(isPresented: $expanded, arrowEdge: .top) {
             MermaidExpandedView(svg: svg, size: size, source: configuration.code)
         }
         .contextMenu {
             Button("Copy Image") { copyImage() }
+                .disabled(showSource)
             Button("Copy Mermaid Source") { copySource() }
-            Button(showSource ? "Hide Source" : "Show Source") { showSource.toggle() }
+            Button(showSource ? "Show Diagram" : "Show Source") { showSource.toggle() }
         }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Diagram")
-        .accessibilityHint("Click to enlarge")
+        .accessibilityElement(children: showSource ? .contain : .ignore)
+        .accessibilityLabel(showSource ? "Diagram source" : "Diagram")
+        .accessibilityHint(showSource ? "" : "Click to enlarge")
         .accessibilityAction(named: "Copy Mermaid source") { copySource() }
+        .accessibilityAction(named: showSource ? "Show diagram" : "Show Mermaid source") { showSource.toggle() }
+    }
+
+    /// The Mermaid source in place of the drawing, in the same card so the toolbar stays put.
+    private var sourceView: some View {
+        ScrollView(.horizontal) {
+            Text(verbatim: key)
+                .font(.system(size: max(10, textSize - 1), design: .monospaced))
+                .lineSpacing(3)
+                .textSelection(.enabled)
+                .fixedSize()
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .scrollIndicators(.automatic)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder private func rendered(svg: String, size: CGSize) -> some View {
+        let layout = Self.layout(natural: size, available: max(80, availableWidth - 24), textSize: textSize)
+        if layout.scrolls {
+            ScrollView(.horizontal) {
+                MermaidWebView(svg: svg, handle: handle)
+                    .frame(width: layout.size.width, height: layout.size.height)
+            }
+            .scrollIndicators(.automatic)
+            .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.x } action: { _, offset in
+                if abs(offset) > 1 && !scrolledSideways { scrolledSideways = true }
+            }
+            .frame(height: layout.size.height + 12)
+            .overlay(alignment: .bottom) {
+                if showsScrollHint {
+                    ScrollHint(contentWidth: layout.size.width).transition(.opacity)
+                }
+            }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: scrolledSideways)
+        } else {
+            // Flexible rather than fixed, so a narrower window shrinks the diagram instead of
+            // the diagram holding the window's content wide (its width is measured from here).
+            MermaidWebView(svg: svg, handle: handle)
+                .aspectRatio(size.width / size.height, contentMode: .fit)
+                .frame(maxWidth: layout.size.width)
+                .frame(maxWidth: .infinity)
+        }
     }
 
     /// Overlay scroll bars stay hidden until scrolling, so a clipped diagram could look complete.
@@ -173,15 +193,52 @@ struct MermaidBlockView: View {
         !scrolledSideways && NSScroller.preferredScrollerStyle == .overlay
     }
 
-    private func toolbar(svg: String, size: CGSize) -> some View {
+    private var toolbar: some View {
         HStack(spacing: 2) {
-            toolbarButton("arrow.up.left.and.arrow.down.right", "Enlarge diagram") { expanded = true }
-            toolbarButton("doc.on.doc", "Copy diagram image") { copyImage() }
-            toolbarButton("chevron.left.forwardslash.chevron.right", showSource ? "Hide Mermaid source" : "Show Mermaid source") { showSource.toggle() }
+            if !showSource {
+                toolbarButton("arrow.up.left.and.arrow.down.right", "Enlarge diagram") { expanded = true }
+                toolbarButton("doc.on.doc", "Copy diagram image") { copyImage() }
+            } else {
+                toolbarButton("doc.on.doc", "Copy Mermaid source") { copySource() }
+            }
+            modeToggle.padding(.leading, 2)
         }
         .padding(3)
         .background(.regularMaterial, in: Capsule())
         .overlay { Capsule().strokeBorder(Color(nsColor: .separatorColor), lineWidth: 0.5) }
+    }
+
+    /// Switches the card between the drawing and its Mermaid source.
+    private var modeToggle: some View {
+        HStack(spacing: 0) {
+            modeSegment("eye", "Show diagram preview", selected: !showSource) { showSource = false }
+            modeSegment("chevron.left.forwardslash.chevron.right", "Show Mermaid source", selected: showSource) { showSource = true }
+        }
+        .padding(1)
+        .background(Color.primary.opacity(0.07), in: Capsule())
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Diagram view")
+    }
+
+    private func modeSegment(_ symbol: String, _ label: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 11, weight: .medium))
+                .frame(width: 24, height: 20)
+                .background {
+                    if selected {
+                        Capsule()
+                            .fill(Color(nsColor: .controlBackgroundColor))
+                            .shadow(color: .black.opacity(0.15), radius: 0.5, y: 0.5)
+                    }
+                }
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(selected ? Color.primary : Color.secondary)
+        .help(label)
+        .accessibilityLabel(label)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private func toolbarButton(_ symbol: String, _ label: String, action: @escaping () -> Void) -> some View {

@@ -13,17 +13,44 @@ final class InferenceSettingsTests: XCTestCase {
         XCTAssertTrue(prompt.hasSuffix("<user_instructions>\nReply in French.\n</user_instructions>"))
     }
 
+    func testEditsStopAtTheLimit() {
+        let limit = 10
+        XCTAssertEqual(Preferences.limitedEdit(from: "", to: "short", limit: limit), "short")
+        XCTAssertEqual(Preferences.limitedEdit(from: "", to: "a long paste here", limit: limit), "a long pas", "A paste is cut to the limit")
+        XCTAssertEqual(Preferences.limitedEdit(from: "0123456789", to: "0123456789x", limit: limit), "0123456789")
+        XCTAssertEqual(Preferences.limitedEdit(from: "", to: "a long paste here", limit: nil), "a long paste here", "No limit when turned off")
+        // Text saved with the limit off is never cut, and can only shrink.
+        XCTAssertEqual(Preferences.limitedEdit(from: "0123456789AB", to: "0123456789ABC", limit: limit), "0123456789AB")
+        XCTAssertEqual(Preferences.limitedEdit(from: "0123456789AB", to: "0123456789A", limit: limit), "0123456789A")
+    }
+
     @MainActor
-    func testCustomInstructionsAreCappedAtTheLimit() {
+    func testTurningTheLimitBackOnKeepsLongInstructions() {
         let limit = KKCopy.customInstructionsLimit
         let long = String(repeating: "a", count: limit) + "OVERFLOW"
-        XCTAssertTrue(KKCopy.systemPrompt(diagrams: false, customInstructions: long)
-            .hasSuffix("<user_instructions>\n" + String(repeating: "a", count: limit) + "\n</user_instructions>"))
         let name = UUID().uuidString
         let defaults = UserDefaults(suiteName: name)!
         defer { defaults.removePersistentDomain(forName: name) }
-        defaults.set(long, forKey: "customInstructions")
-        XCTAssertEqual(Preferences(defaults: defaults).customInstructions.count, limit, "Oversized saved text loads trimmed")
+        let prefs = Preferences(defaults: defaults)
+        XCTAssertFalse(prefs.unlimitedCustomInstructions, "The limit is on by default")
+        XCTAssertEqual(prefs.customInstructionsLimit, limit)
+        prefs.unlimitedCustomInstructions = true
+        prefs.customInstructions = long
+        XCTAssertNil(prefs.customInstructionsLimit)
+        XCTAssertFalse(prefs.customInstructionsOverLimit)
+        prefs.customInstructionsWarningDismissed = true
+        prefs.unlimitedCustomInstructions = false
+        XCTAssertTrue(prefs.customInstructionsOverLimit)
+        XCTAssertFalse(prefs.customInstructionsWarningDismissed, "Turning the limit back on warns again")
+        let reloaded = Preferences(defaults: defaults)
+        XCTAssertEqual(reloaded.customInstructions, long, "Long saved text loads intact")
+        XCTAssertTrue(reloaded.customInstructionsOverLimit)
+        XCTAssertTrue(KKCopy.systemPrompt(diagrams: false, customInstructions: long)
+            .hasSuffix("<user_instructions>\n" + long + "\n</user_instructions>"), "Sent in full")
+        reloaded.unlimitedCustomInstructions = true
+        reloaded.resetAdvanced()
+        XCTAssertFalse(reloaded.unlimitedCustomInstructions, "Restore defaults turns the limit back on")
+        XCTAssertEqual(reloaded.customInstructions, long)
     }
 
     @MainActor

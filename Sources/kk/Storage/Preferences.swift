@@ -15,6 +15,34 @@ final class Preferences: ObservableObject {
     @Published var customInstructions: String {
         didSet { defaults.set(customInstructions, forKey: "customInstructions") }
     }
+    /// Experimental: lets custom instructions grow past `KKCopy.customInstructionsLimit`.
+    @Published var unlimitedCustomInstructions: Bool {
+        didSet {
+            defaults.set(unlimitedCustomInstructions, forKey: "unlimitedCustomInstructions")
+            // Turning the limit back on with longer instructions warns again, even if dismissed before.
+            if oldValue && !unlimitedCustomInstructions { customInstructionsWarningDismissed = false }
+        }
+    }
+    @Published var customInstructionsWarningDismissed: Bool {
+        didSet { defaults.set(customInstructionsWarningDismissed, forKey: "customInstructionsWarningDismissed") }
+    }
+
+    /// The limit in effect, or nil when it's turned off.
+    var customInstructionsLimit: Int? { unlimitedCustomInstructions ? nil : KKCopy.customInstructionsLimit }
+
+    /// Instructions saved while the limit was off that are longer than it allows. They're kept and
+    /// sent in full rather than cut, and can only get shorter until they fit.
+    var customInstructionsOverLimit: Bool {
+        customInstructionsLimit.map { customInstructions.count > $0 } ?? false
+    }
+
+    /// The text to keep after an edit from `old` to `new`. Under the limit, edits stop at it (a
+    /// long paste is cut). Text already over the limit is never cut, but can't grow.
+    nonisolated static func limitedEdit(from old: String, to new: String, limit: Int?) -> String {
+        guard let limit, new.count > limit else { return new }
+        if old.count > limit { return new.count <= old.count ? new : old }
+        return String(new.prefix(limit))
+    }
 
     @Published var reasoningEffort: String { didSet { defaults.set(reasoningEffort, forKey: "reasoningEffort") } }
     @Published var customInferenceParameters: String { didSet { defaults.set(customInferenceParameters, forKey: "customInferenceParameters") } }
@@ -179,7 +207,10 @@ final class Preferences: ObservableObject {
         repairDiagrams = defaults.object(forKey: "repairDiagrams") as? Bool ?? true
         repairMath = defaults.object(forKey: "repairMath") as? Bool ?? true
         focusOnAnswerComplete = defaults.object(forKey: "focusOnAnswerComplete") as? Bool ?? true
-        customInstructions = String((defaults.string(forKey: "customInstructions") ?? "").prefix(KKCopy.customInstructionsLimit))
+        // Never trimmed on load: text saved with the limit off stays intact (see customInstructionsOverLimit).
+        customInstructions = defaults.string(forKey: "customInstructions") ?? ""
+        unlimitedCustomInstructions = defaults.bool(forKey: "unlimitedCustomInstructions")
+        customInstructionsWarningDismissed = defaults.bool(forKey: "customInstructionsWarningDismissed")
         let pageImages = defaults.object(forKey: "pdfPageImageLimit") as? Int ?? AttachmentLimits.defaultPageImages
         pdfPageImageLimit = AttachmentLimits.pageImageOptions.contains(pageImages) ? pageImages : AttachmentLimits.defaultPageImages
         compactWidthLevel = BarWidths.clamp(defaults.object(forKey: "compactWidthLevel") as? Int ?? BarWidths.compactDefault)
@@ -272,6 +303,7 @@ final class Preferences: ObservableObject {
         repairDiagrams = true
         repairMath = true
         focusOnAnswerComplete = true
+        unlimitedCustomInstructions = false
     }
 
     private enum Keys {

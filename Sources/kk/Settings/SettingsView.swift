@@ -126,19 +126,12 @@ struct SettingsView: View {
                         }
                     }
                     .accessibilityLabel("Custom instructions")
-                    .onChange(of: preferences.customInstructions) { _, text in
-                        if text.count > KKCopy.customInstructionsLimit {
-                            preferences.customInstructions = String(text.prefix(KKCopy.customInstructionsLimit))
-                        }
+                    .onChange(of: preferences.customInstructions) { old, text in
+                        let kept = Preferences.limitedEdit(from: old, to: text, limit: preferences.customInstructionsLimit)
+                        if kept != text { preferences.customInstructions = kept }
                     }
-                let count = preferences.customInstructions.count
-                let limit = KKCopy.customInstructionsLimit
-                Text("\(count.formatted()) / \(limit.formatted()) characters")
-                    .font(.caption)
-                    .monospacedDigit()
-                    .foregroundStyle(count >= limit ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
-                    .frame(maxWidth: .infinity, alignment: .trailing)
-                    .accessibilityLabel("\(count.formatted()) of \(limit.formatted()) characters used")
+                customInstructionsCount
+                CustomInstructionsLimitWarning(preferences: preferences)
             } header: {
                 Text("Custom instructions")
             } footer: {
@@ -161,6 +154,28 @@ struct SettingsView: View {
         }
         .formStyle(.grouped)
         .padding(20)
+    }
+
+    @ViewBuilder private var customInstructionsCount: some View {
+        let count = preferences.customInstructions.count
+        if let limit = preferences.customInstructionsLimit {
+            let style: AnyShapeStyle = count > limit ? AnyShapeStyle(.red) : count == limit ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary)
+            Text("\(count.formatted()) / \(limit.formatted()) characters")
+                .font(.caption)
+                .monospacedDigit()
+                .foregroundStyle(style)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .accessibilityLabel(count > limit
+                    ? "\(count.formatted()) characters, over the \(limit.formatted()) character limit"
+                    : "\(count.formatted()) of \(limit.formatted()) characters used")
+        } else {
+            Text("\(count.formatted()) characters · No limit")
+                .font(.caption)
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .help("The character limit is off in Advanced settings.")
+        }
     }
 
     private var shortcuts: some View {
@@ -307,6 +322,42 @@ struct SettingsView: View {
         } catch {
             keyError = true
             statusMessage = error.localizedDescription
+        }
+    }
+}
+
+/// Shown when custom instructions saved with the limit off are longer than the limit allows.
+/// They're kept and sent in full; this explains why the counter is red and typing is blocked.
+struct CustomInstructionsLimitWarning: View {
+    @ObservedObject var preferences: Preferences
+
+    var body: some View {
+        if preferences.customInstructionsOverLimit, !preferences.customInstructionsWarningDismissed,
+           let limit = preferences.customInstructionsLimit {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.red)
+                    .accessibilityHidden(true)
+                Text("Custom instructions are \(preferences.customInstructions.count.formatted()) characters, over the \(limit.formatted())-character limit. They're still sent in full, but can't grow until they're shortened. To keep them longer, turn on “Remove custom instructions character limit” in Advanced.")
+                    .font(.caption)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                Button {
+                    preferences.customInstructionsWarningDismissed = true
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .frame(width: 16, height: 16)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .help("Dismiss")
+                .accessibilityLabel("Dismiss warning")
+            }
+            .padding(8)
+            .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+            .accessibilityElement(children: .contain)
         }
     }
 }

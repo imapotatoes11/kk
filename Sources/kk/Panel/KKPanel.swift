@@ -11,6 +11,8 @@ final class KKPanel: NSPanel {
     }
 
     var onExpandShortcut: ((NSEvent) -> Bool)?
+    /// Called when the question field becomes first responder.
+    var onPromptFocus: (() -> Void)?
 
     override func sendEvent(_ event: NSEvent) {
         if event.type == .keyDown, onExpandShortcut?(event) == true { return }

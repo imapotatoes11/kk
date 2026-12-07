@@ -197,6 +197,12 @@ final class PromptTextView: NSTextView {
         onTextLayoutChange?()
     }
 
+    override func becomeFirstResponder() -> Bool {
+        let became = super.becomeFirstResponder()
+        if became, let panel = window as? KKPanel, panel.promptEditor === self { panel.onPromptFocus?() }
+        return became
+    }
+
     private var keyModifiers: NSEvent.ModifierFlags?
 
     override func keyDown(with event: NSEvent) {

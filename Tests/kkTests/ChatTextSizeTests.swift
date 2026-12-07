@@ -49,7 +49,7 @@ final class ChatTextSizeTests: XCTestCase {
         defer { chat.reset(); panelController.hide() }
         let panel = try XCTUnwrap(panelController.panel)
         let host = try XCTUnwrap(panel.contentView)
-        chat.prompt = "Explain $x=2$."
+        chat.prompt = "Explain $\\frac{x}{2}$."
         chat.submit()
         for _ in 0..<100 {
             if !chat.isStreaming { break }
@@ -65,8 +65,8 @@ final class ChatTextSizeTests: XCTestCase {
                 try await Task.sleep(for: .milliseconds(800))
                 host.layoutSubtreeIfNeeded()
                 let labels = descendants(host).compactMap { $0 as? MTMathUILabel }
-                let userMath = try XCTUnwrap(labels.first { $0.latex == "x=2" })
-                let answerMath = try XCTUnwrap(labels.first { $0.latex == "y=3" })
+                let userMath = try XCTUnwrap(labels.first { $0.latex.contains("{x}") })
+                let answerMath = try XCTUnwrap(labels.first { $0.latex.contains("{y}") })
                 XCTAssertEqual(userMath.fontSize, CGFloat(size), "Sent questions must use the chat setting")
                 XCTAssertEqual(answerMath.fontSize, CGFloat(size), "Answers must use the chat setting")
                 let promptScroll = try XCTUnwrap(descendants(host).compactMap { $0 as? PromptScrollView }.first)
@@ -122,7 +122,7 @@ private final class ChatFontResponse: URLProtocol, @unchecked Sendable {
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
-        let answer = "## A short answer\n\nThe answer has **bold text**, a list, and math $y=3$.\n\n- First item\n- Second item"
+        let answer = "## A short answer\n\nThe answer has **bold text**, a list, and math $\\frac{y}{3}$.\n\n- First item\n- Second item"
         let event: [String: Any] = ["choices": [["delta": ["content": answer]]]]
         let data = try! JSONSerialization.data(withJSONObject: event)
         let body = "data: " + String(decoding: data, as: UTF8.self) + "\n\ndata: [DONE]\n\n"

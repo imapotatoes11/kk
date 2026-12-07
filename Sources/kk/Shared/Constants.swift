@@ -31,12 +31,14 @@ enum KKCopy {
 
     static func systemPrompt(diagrams: Bool, customInstructions: String = "") -> String {
         let prompt = diagrams ? basePrompt + " " + diagramGuidance : basePrompt
-        let custom = String(customInstructions.prefix(customInstructionsLimit)).trimmingCharacters(in: .whitespacesAndNewlines)
+        // The limit is enforced while editing; text saved with it turned off is sent whole.
+        let custom = customInstructions.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !custom.isEmpty else { return prompt }
         return prompt + "\n\n" + customInstructionsPreamble + "\n<user_instructions>\n" + custom + "\n</user_instructions>"
     }
 
-    /// Roughly a page of text; keeps every request's prompt overhead bounded.
+    /// Roughly a page of text; keeps every request's prompt overhead bounded. Advanced settings
+    /// can turn it off (experimental).
     static let customInstructionsLimit = 4_000
     static let customInstructionsPreamble = """
     The user has provided the following custom instructions for how you should respond. Follow them in every answer unless they conflict with the user's current request, which takes priority.
