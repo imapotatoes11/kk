@@ -190,7 +190,7 @@ final class MermaidRenderer: NSObject, WKNavigationDelegate {
             do {
                 let value = try await webView.callAsyncJavaScript(
                     "return await window.kkMermaid.render(code, config, id)",
-                    arguments: ["code": key, "config": theme.configuration, "id": "kk-diagram-\(self.counter)"],
+                    arguments: ["code": Self.preservingMathSpacing(key), "config": theme.configuration, "id": "kk-diagram-\(self.counter)"],
                     in: nil, contentWorld: .page
                 )
                 guard let object = value as? [String: Any] else { return .failure("The diagram couldn't be drawn.") }
@@ -206,6 +206,35 @@ final class MermaidRenderer: NSObject, WKNavigationDelegate {
         renderCache[cacheKey] = result
         if case .failure(let message) = result { validationCache[key] = message }
         return result
+    }
+
+    /// Mermaid lays out a label that contains `$$…$$` math as a flex row, which drops the
+    /// spaces between the words and the math ("Energy $$E$$ here" draws as "EnergyEhere").
+    /// Non-breaking spaces survive that layout, so the spaces next to math become those.
+    nonisolated static func preservingMathSpacing(_ code: String) -> String {
+        guard code.contains("$$") else { return code }
+        return code.components(separatedBy: "\n").map { line -> String in
+            var characters = Array(line)
+            var opening = true
+            var index = 0
+            let boundaries: Set<Character> = ["\"", "[", "]", "(", ")", "{", "}", "|", ":"]
+            while index + 1 < characters.count {
+                guard characters[index] == "$", characters[index + 1] == "$" else { index += 1; continue }
+                if opening {
+                    if index >= 2, characters[index - 1] == " ", !characters[index - 2].isWhitespace, !boundaries.contains(characters[index - 2]) {
+                        characters[index - 1] = "\u{00A0}"
+                    }
+                } else {
+                    let after = index + 2
+                    if after + 1 < characters.count, characters[after] == " ", !characters[after + 1].isWhitespace, !boundaries.contains(characters[after + 1]) {
+                        characters[after] = "\u{00A0}"
+                    }
+                }
+                opening.toggle()
+                index += 2
+            }
+            return String(characters)
+        }.joined(separator: "\n")
     }
 
     // MARK: - Page setup

@@ -3,7 +3,7 @@ import MarkdownView
 import SwiftUI
 import WebKit
 
-/// Renders ```mermaid fences as diagrams and every other code block with MarkdownView's default.
+/// Renders ```mermaid fences as diagrams and every other code block with syntax highlighting.
 struct KKCodeBlockStyle: MarkdownCodeBlockStyle {
     func makeBody(configuration: Configuration) -> some View {
         KKCodeBlock(configuration: configuration)
@@ -15,14 +15,23 @@ private struct KKCodeBlock: View {
     @Environment(\.kkRenderDiagrams) private var renderDiagrams
     @Environment(\.kkMermaidRepairs) private var repairs
     @Environment(\.kkMathRepairs) private var mathRepairs
+    @Environment(\.kkGenerativeUI) private var generativeUI
+    @Environment(\.kkWidgetRepairs) private var widgetRepairs
+    @Environment(\.kkScreenAnnotations) private var screenAnnotations
+
+    private var language: String { configuration.language?.lowercased() ?? "" }
 
     var body: some View {
-        if renderDiagrams, configuration.language?.lowercased() == "mermaid" {
+        if renderDiagrams, language == "mermaid" {
             MermaidBlockView(configuration: configuration, store: repairs ?? .empty)
         } else if configuration.language == MathMarkdown.failureLanguage {
             MathFailureView(configuration: configuration, store: mathRepairs ?? .empty)
+        } else if generativeUI, language == GenerativeUI.language {
+            GenerativeUIBlockView(configuration: configuration, store: widgetRepairs ?? .empty)
+        } else if let screenAnnotations, language == AIAnnotationParser.language {
+            ScreenAnnotationCard(configuration: configuration, store: screenAnnotations)
         } else {
-            DefaultCodeBlockStyle().makeBody(configuration: configuration)
+            CodeBlockView(code: configuration.code, language: configuration.language)
         }
     }
 }
@@ -148,7 +157,7 @@ struct MermaidBlockView: View {
     /// The Mermaid source in place of the drawing, in the same card so the toolbar stays put.
     private var sourceView: some View {
         ScrollView(.horizontal) {
-            Text(verbatim: key)
+            Text(SyntaxHighlighter.highlight(key, language: .mermaid, isDark: colorScheme == .dark))
                 .font(.system(size: max(10, textSize - 1), design: .monospaced))
                 .lineSpacing(3)
                 .textSelection(.enabled)
@@ -269,7 +278,7 @@ struct MermaidBlockView: View {
                 .foregroundStyle(.secondary)
                 .help(message)
                 .accessibilityHint(message)
-            DefaultCodeBlockStyle().makeBody(configuration: configuration)
+            CodeBlockView(code: configuration.code, language: "mermaid")
         }
     }
 

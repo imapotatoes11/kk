@@ -1,0 +1,191 @@
+import AppKit
+import MarkdownView
+import SwiftUI
+
+/// Stands in for a ```kk-annotate block: the marks' status and controls instead of raw JSON.
+struct ScreenAnnotationCard: View {
+    let configuration: MarkdownCodeBlockStyleConfiguration
+    @ObservedObject var store: AIAnnotationStore
+    @Environment(\.kkMarkdownStreaming) private var isStreaming
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var previewing = false
+    @State private var showJSON = false
+
+    private var entry: AIAnnotationStore.Entry? { store.entry(forCode: configuration.code) }
+    private var parsed: [AIAnnotation]? { AIAnnotationParser.parse(configuration.code) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if isStreaming {
+                progress("Preparing screen marks…")
+            } else if let entry {
+                if case .checking(let pass) = entry.phase {
+                    progress(pass > 1 ? "Rechecking placement…" : "Checking placement on your screen…")
+                } else {
+                    ready(entry)
+                }
+            } else if let parsed, !parsed.isEmpty {
+                summary(count: parsed.count, detail: "These marks have no screen capture to place them on.")
+            } else {
+                unreadable
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
+        .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(Color(nsColor: .separatorColor), lineWidth: 0.5).allowsHitTesting(false) }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Screen marks")
+    }
+
+    private func progress(_ text: String) -> some View {
+        HStack(spacing: 8) {
+            ThinkingGlyph().frame(width: 20, height: 16)
+            Text(text).font(.system(size: 12)).foregroundStyle(.secondary)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder private func ready(_ entry: AIAnnotationStore.Entry) -> some View {
+        let visible = store.visibleMessageID == entry.messageID
+        if entry.marks.isEmpty {
+            unreadable
+        } else {
+            HStack(spacing: 8) {
+                Image(systemName: "scope").foregroundStyle(Color.accentColor)
+                Text(title(entry, visible: visible)).font(.system(size: 12, weight: .medium))
+                verificationBadge(entry.phase)
+                Spacer(minLength: 6)
+                Button(visible ? "Hide" : "Show on Screen") { visible ? store.hide() : store.show(entry.messageID) }
+                    .disabled(entry.displays.isEmpty)
+                    .help(visible ? "Remove the marks from your screen" : "Draw the marks over your screen again")
+                Button("Preview") { previewing = true }
+                    .disabled(entry.images.isEmpty)
+                    .help("See the marks on the screen capture that was sent")
+                    .popover(isPresented: $previewing, arrowEdge: .bottom) {
+                        ScreenAnnotationPreview(entry: entry, marks: store.displayMarks(entry), markStyle: store.markStyle)
+                    }
+            }
+            .controlSize(.small)
+            .buttonStyle(.borderless)
+            let labeled = store.displayMarks(entry).filter { $0.label != nil || $0.step != nil }
+            if !labeled.isEmpty {
+                ScrollView(.horizontal) {
+                    HStack(spacing: 6) {
+                        ForEach(labeled.sorted { ($0.step ?? 100) < ($1.step ?? 100) }) { mark in chip(mark, visible: visible) }
+                    }
+                }
+                .scrollIndicators(.never)
+            }
+            if visible && store.occluded {
+                HStack(spacing: 8) {
+                    Label("Some marks are behind kk.", systemImage: "rectangle.on.rectangle")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                    Button("Peek") { store.peek() }
+                        .buttonStyle(.link).font(.system(size: 11))
+                        .help("Fade kk for a moment. You can also hold Option.")
+                }
+            }
+            if let notice = store.notice, visible || store.visibleMessageID == nil {
+                Label(notice, systemImage: "exclamationmark.triangle")
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func title(_ entry: AIAnnotationStore.Entry, visible: Bool) -> String {
+        let count = entry.marks.count == 1 ? "1 mark" : "\(entry.marks.count) marks"
+        return visible ? "\(count) on your screen" : count
+    }
+
+    @ViewBuilder private func verificationBadge(_ phase: AIAnnotationStore.Phase) -> some View {
+        switch phase {
+        case .ready(.verified):
+            Image(systemName: "checkmark.circle").foregroundStyle(.secondary).help("The model checked these marks on your capture.")
+                .accessibilityLabel("Placement checked")
+        case .ready(.corrected):
+            Image(systemName: "checkmark.circle").foregroundStyle(.secondary).help("The model checked and adjusted these marks on your capture.")
+                .accessibilityLabel("Placement checked and adjusted")
+        case .ready(.unverified(let reason)):
+            Image(systemName: "questionmark.circle").foregroundStyle(.secondary).help("Placement wasn't checked. \(reason)")
+                .accessibilityLabel("Placement not checked")
+        default:
+            EmptyView()
+        }
+    }
+
+    private func chip(_ mark: AIAnnotation, visible: Bool) -> some View {
+        HStack(spacing: 5) {
+            Circle().fill(mark.color.color).frame(width: 8, height: 8)
+            if let step = mark.step { Text("\(step)").font(.system(size: 11, weight: .bold)).monospacedDigit() }
+            if let label = mark.label { Text(label).font(.system(size: 11)).lineLimit(1) }
+        }
+        .padding(.horizontal, 8)
+        .frame(height: 22)
+        .background(Color.primary.opacity(store.highlightedID == mark.id && visible ? 0.14 : 0.06), in: Capsule())
+        .onHover { hovering in
+            guard visible else { return }
+            store.highlight(hovering ? mark.id : nil)
+        }
+        .help(visible ? "Highlight this mark on screen" : (mark.label ?? ""))
+    }
+
+    private var unreadable: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Label("Couldn't read these screen marks.", systemImage: "exclamationmark.triangle")
+                    .font(.system(size: 12)).foregroundStyle(.secondary)
+                Button(showJSON ? "Hide Details" : "Details") { showJSON.toggle() }
+                    .buttonStyle(.link).font(.system(size: 11))
+            }
+            if showJSON { CodeBlockView(code: configuration.code, language: "json", showsHeader: false) }
+        }
+    }
+
+    private func summary(count: Int, detail: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Label(count == 1 ? "1 screen mark" : "\(count) screen marks", systemImage: "scope").font(.system(size: 12, weight: .medium))
+            Text(detail).font(.system(size: 11)).foregroundStyle(.secondary)
+        }
+    }
+}
+
+/// The marks drawn on the capture that was sent: always accurate, even after the screen changed.
+struct ScreenAnnotationPreview: View {
+    let entry: AIAnnotationStore.Entry
+    /// The marks in the colors they're drawn in.
+    let marks: [AIAnnotation]
+    var markStyle = ScreenMarkStyle()
+    @State private var images: [NSImage] = []
+
+    var body: some View {
+        let screen = NSScreen.main?.visibleFrame.size ?? CGSize(width: 1200, height: 800)
+        let maxWidth = min(720, screen.width * 0.6)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                ForEach(Array(images.enumerated()), id: \.offset) { index, image in
+                    if images.count > 1 { Text(entry.displays.indices.contains(index) ? entry.displays[index].name : "Display \(index + 1)").font(.caption).foregroundStyle(.secondary) }
+                    Image(nsImage: image)
+                        .resizable()
+                        .aspectRatio(image.size, contentMode: .fit)
+                        .frame(maxWidth: maxWidth)
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .accessibilityLabel("Screen capture with the model's marks")
+                }
+            }
+            .padding(14)
+        }
+        .frame(width: maxWidth + 28)
+        .frame(maxHeight: screen.height * 0.7)
+        .task {
+            images = entry.images.indices.compactMap { index in
+                let shown = marks.filter { $0.display == index }
+                guard !shown.isEmpty, let image = ImageProcessor.cgImage(from: entry.images[index]),
+                      let drawn = AIAnnotationRenderer.preview(shown, on: image,
+                        displayWidth: entry.displays.indices.contains(index) ? entry.displays[index].frame.width : nil, markStyle: markStyle) else { return nil }
+                return NSImage(cgImage: drawn, size: NSSize(width: drawn.width, height: drawn.height))
+            }
+        }
+    }
+}

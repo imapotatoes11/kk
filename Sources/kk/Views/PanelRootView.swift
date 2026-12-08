@@ -73,6 +73,10 @@ struct PanelRootView: View {
         .environment(\.kkRenderDiagrams, preferences.renderDiagrams)
         .environment(\.kkWrapLaTeX, preferences.wrapLaTeX)
         .environment(\.kkDiagramAccent, preferences.accent.nsColor)
+        .environment(\.kkGenerativeUI, preferences.generativeUIEnabled)
+        .environment(\.kkScreenAnnotations, preferences.screenAnnotationsEnabled ? chat.screenAnnotations : nil)
+        .environment(\.kkWidgetRepairs, chat.widgetRepairs)
+        .environment(\.kkRepairWidget, { [weak chat] code, error in chat?.repairWidget(code, error: error) })
         .task {
             while !Task.isCancelled {
                 await chat.refreshScreenAccess()

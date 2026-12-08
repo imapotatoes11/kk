@@ -29,8 +29,14 @@ enum Defaults {
 enum KKCopy {
     static var systemPrompt: String { systemPrompt(diagrams: true) }
 
-    static func systemPrompt(diagrams: Bool, customInstructions: String = "") -> String {
-        let prompt = diagrams ? basePrompt + " " + diagramGuidance : basePrompt
+    /// - Parameters:
+    ///   - generativeUI: Allows interactive ```kk-ui widgets (experimental).
+    ///   - screenAnnotations: The number of screen captures attached to the latest question
+    ///     when the model may mark them (experimental); zero leaves the guidance out entirely.
+    static func systemPrompt(diagrams: Bool, generativeUI: Bool = false, screenAnnotations: Int = 0, customInstructions: String = "") -> String {
+        var prompt = diagrams ? basePrompt + " " + diagramGuidance : basePrompt
+        if generativeUI { prompt += "\n\n" + generativeUIGuidance }
+        if screenAnnotations > 0 { prompt += "\n\n" + screenAnnotationGuidance(displays: screenAnnotations) }
         // The limit is enforced while editing; text saved with it turned off is sent whole.
         let custom = customInstructions.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !custom.isEmpty else { return prompt }
@@ -48,8 +54,29 @@ enum KKCopy {
     When a diagram would genuinely clarify the answer (a process, sequence, architecture, state machine, or set of relationships), you may include one as a Mermaid code block (```mermaid). It is drawn for the user. Keep diagrams small and focused, and still explain in text. Use valid Mermaid 11 syntax: put node labels that contain spaces, punctuation, or parentheses in double quotes (for example A["f(x) = 2x"]), and don't put HTML or Markdown inside labels. For math in a diagram, wrap it in double dollar signs inside a quoted label, for example A["$$\\frac{1}{2}mv^2$$"]; this works only in flowcharts and sequence diagrams, and single dollar signs aren't rendered as math.
     """
 
+    static let generativeUIGuidance = """
+    When interactivity or a custom visual would genuinely help more than text, a table, math, or a diagram (for example a calculator, sliders that change a plot, a step-through of an algorithm, a quiz, or a unit converter), you may include a small interactive widget as a ```kk-ui code block. It must be one self-contained HTML fragment with inline <style> and <script>, written in plain JavaScript, using inline SVG or <canvas> for graphics. It runs offline in a sandbox: never load anything external (no CDNs, script src, imports, fetch, web fonts, or remote images), and don't use alert, prompt, confirm, storage, or forms that submit. Buttons, inputs, sliders, tables, and text are already styled to match kk; for your own colors and fonts use the CSS variables --kk-text, --kk-text-secondary, --kk-surface, --kk-border, --kk-accent, --kk-accent-text, --kk-radius, --kk-font, and --kk-mono so the widget follows light and dark mode, and keep the page background transparent. Let the content set the height (never 100vh or full-height layouts), keep it compact (under about 500px tall), and make it work from 320px wide. Use at most one or two widgets per answer, and still explain in text.
+    """
+
+    static func screenAnnotationGuidance(displays: Int) -> String {
+        let displayNote = displays > 1
+            ? " \(displays) screen captures are attached to the latest question; set \"display\" to the capture's index (0 for the first, 1 for the second, and so on)."
+            : ""
+        return """
+        You can point at things on the user's screen. When showing a location would genuinely help, such as where to click, which control or line has the problem, or which part of a figure you mean, add one ```kk-annotate code block at the end of your answer with JSON like {"annotations": [{"kind": "box", "rect": [x1, y1, x2, y2], "label": "Export button"}]}. kk draws these marks over the user's live screen and hides the block itself, so still explain everything in text. Coordinates are integers from 0 to 1000 across the width and height of the latest screen capture, measured from its top-left corner ((0, 0) is the top-left, (1000, 1000) the bottom-right), whatever the image's pixel size or aspect ratio. Kinds: "box" or "ellipse" with "rect": [x1, y1, x2, y2] tightly around the target; "arrow" with "from": [x, y] and "to": [x, y], where "to" is the arrowhead touching the target; "point" with "point": [x, y] on the target's center. Optional fields: "label" (2 to 4 words), "step" (1, 2, 3, … for ordered steps), and "id". kk chooses the colors.\(displayNote) Use at most 8 marks, only for things visible in the latest capture, and leave the block out when location doesn't matter to the answer.
+        """
+    }
+
+    static let screenAnnotationVerificationPrompt = """
+    These images show the screen capture with your proposed marks drawn on it. Each mark is tagged with its id (#1, #2, …), and rulers along the top and left edges, with faint grid lines every 100 units, show the 0–1000 coordinate scale. Check every mark carefully: does each box or ellipse tightly surround its intended target, does each arrowhead and point land exactly on it, and does each label name the right thing? If every mark is placed correctly, reply with just OK. Otherwise reply with only a corrected ```kk-annotate block containing the complete set of marks (all of them, not only the changed ones), using the same 0–1000 coordinates of the original capture. Don't add explanations.
+    """
+
+    static let widgetRepairPrompt = """
+    You fix interactive HTML widgets that fail when they run. Reply with only the corrected widget in a single ```kk-ui code block, with no explanation. Keep its purpose, layout, and behavior; change only what's needed to fix the error. It must stay one self-contained HTML fragment with inline <style> and <script> that loads nothing external.
+    """
+
     static let diagramRepairPrompt = """
-    You fix Mermaid diagram syntax. Reply with only the corrected diagram in a single ```mermaid code block, with no explanation. Keep the diagram's type, structure, meaning, and labels. Use valid Mermaid 11 syntax. Put node labels that contain spaces, punctuation, or parentheses in double quotes, and remove HTML or Markdown from labels. Keep any $$...$$ math in labels exactly as written.
+    You fix Mermaid diagram syntax. Reply with only the corrected diagram in a single ```mermaid code block, with no explanation. Keep the diagram's type, structure, meaning, and labels. Use valid Mermaid 11 syntax. Put node labels that contain spaces, punctuation, or parentheses in double quotes, and remove HTML or Markdown from labels. Keep any $$...$$ math in labels exactly as written, unless the error is in that math's LaTeX; then correct only the LaTeX.
     """
 
     static let mathRepairPrompt = """

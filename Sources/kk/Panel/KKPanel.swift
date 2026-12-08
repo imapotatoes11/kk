@@ -1,4 +1,5 @@
 import AppKit
+import WebKit
 
 final class KKPanel: NSPanel {
     weak var promptEditor: NSTextView?
@@ -31,6 +32,10 @@ final class KKPanel: NSPanel {
             if let text = firstResponder as? NSTextView, text.selectedRange().length > 0 {
                 return super.performKeyEquivalent(with: event)
             }
+            // An interactive widget has focus: copy its selection, not the answer.
+            if let view = firstResponder as? NSView, view is WKWebView || view.enclosingWebView != nil {
+                return super.performKeyEquivalent(with: event)
+            }
             if onCopyShortcut?() == true { return true }
         }
         // Handle ⌘V here so pasted images and files attach even when the Edit menu would
@@ -48,5 +53,16 @@ final class KKPanel: NSPanel {
 
     override func cancelOperation(_ sender: Any?) {
         onEscape?()
+    }
+}
+
+private extension NSView {
+    var enclosingWebView: WKWebView? {
+        var view = superview
+        while let current = view {
+            if let web = current as? WKWebView { return web }
+            view = current.superview
+        }
+        return nil
     }
 }

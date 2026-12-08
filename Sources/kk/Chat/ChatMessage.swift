@@ -7,6 +7,8 @@ struct ChatMessage: Identifiable, Equatable, Sendable {
     var screenData: Data?
     var additionalScreenData: [Data] = []
     var screenNames: [String] = []
+    /// The displays the screen captures show, in the same order, for placing the model's marks.
+    var screenDisplays: [CapturedDisplay] = []
     var attachments: [Attachment] = []
     var isComplete = true
     var isInferred = false
@@ -48,8 +50,9 @@ struct ChatMessage: Identifiable, Equatable, Sendable {
         return max(0, (reasoningEndedAt ?? now).timeIntervalSince(reasoningStartedAt))
     }
 
-    init(id: UUID = UUID(), role: Role, content: String, screenData: Data? = nil, additionalScreenData: [Data] = [], screenNames: [String] = [], attachments: [Attachment] = []) {
+    init(id: UUID = UUID(), role: Role, content: String, screenData: Data? = nil, additionalScreenData: [Data] = [], screenNames: [String] = [], screenDisplays: [CapturedDisplay] = [], attachments: [Attachment] = []) {
         self.id = id
+        self.screenDisplays = screenDisplays
         self.role = role
         self.content = content
         self.screenData = screenData

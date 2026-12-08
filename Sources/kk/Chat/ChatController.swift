@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import CoreGraphics
 import Foundation
 
@@ -32,6 +33,8 @@ final class ChatController: ObservableObject {
     var prepareAdditionalScreens: (() async throws -> [Data])?
     @Published private(set) var additionalScreenData: [Data] = []
     @Published private(set) var capturedScreenNames: [String] = []
+    /// The displays being captured, in the same order as the images.
+    private(set) var capturedDisplays: [CapturedDisplay] = []
     private var captureAdditionalScreens: [NSScreen] = []
     var prepareScreen: ((Data) async throws -> Data)?
     var onPickFiles: (() -> Void)?
@@ -41,9 +44,16 @@ final class ChatController: ObservableObject {
     private var attachmentTasks: [UUID: Task<Void, Never>] = [:]
     private var attachmentNoticeTask: Task<Void, Never>?
     let diagramRepairs = MermaidRepairStore()
+    /// The model's screen marks per answer (experimental).
+    let screenAnnotations = AIAnnotationStore()
+    /// Rounds of showing the model its marks; a second round runs only after a large correction.
+    static let annotationCheckRounds = 2
     /// Returns the Mermaid parser's error, or nil for a valid diagram. Replaceable in tests.
     var validateDiagram: @MainActor (String) async -> String? = { await MermaidRenderer.shared.validate($0) }
     private var diagramTasks: [UUID: Task<Void, Never>] = [:]
+    /// Interactive widgets being fixed on request (experimental generative UI).
+    let widgetRepairs = MermaidRepairStore()
+    private var widgetTasks: [UUID: Task<Void, Never>] = [:]
     let equationRepairs = MathRepairStore()
     private var equationTasks: [UUID: Task<Void, Never>] = [:]
     /// Equations sent in one repair request; more are left to the Fix button.
@@ -102,7 +112,12 @@ final class ChatController: ObservableObject {
         self.captureSnapshot = capture ?? { displayID in try await captureService.captureSnapshot(displayID: displayID) }
         self.apiClient = apiClient
         self.screenContextState = initialScreenContext
+        markStyleSubscription = Publishers.CombineLatest3(preferences.$screenMarkColor, preferences.$screenMarkTextScale, preferences.$screenMarkLineWidth)
+            .map { ScreenMarkStyle(color: $0, textScale: CGFloat($1), lineWidth: CGFloat($2)) }
+            .removeDuplicates()
+            .sink { [weak self] style in self?.screenAnnotations.markStyle = style }
     }
+    private var markStyleSubscription: AnyCancellable?
 
     func reset() {
         cancelRevision()
@@ -124,14 +139,19 @@ final class ChatController: ObservableObject {
         captureAdditionalScreens = []
         additionalScreenData = []
         capturedScreenNames = []
+        capturedDisplays = []
         captureDeniedWithGrantedPreflight = false
         cancelAttachmentTasks()
+        screenAnnotations.reset()
         diagramTasks.values.forEach { $0.cancel() }
         diagramTasks = [:]
         diagramRepairs.reset()
         equationTasks.values.forEach { $0.cancel() }
         equationTasks = [:]
         equationRepairs.reset()
+        widgetTasks.values.forEach { $0.cancel() }
+        widgetTasks = [:]
+        widgetRepairs.reset()
         pendingAttachments = []
         isDropTargeted = false
         attachmentNotice = nil
@@ -156,6 +176,7 @@ final class ChatController: ObservableObject {
         annotatedPreviewData = nil
         isPreviewPresented = false
         capturedScreenNames = ([screen] + additionalScreens).map(\.localizedName)
+        capturedDisplays = ([screen] + additionalScreens).map(CapturedDisplay.init(screen:))
         let captureID = UUID()
         activeCaptureID = captureID
         guard captureService.hasPassiveAccess, !captureDeniedWithGrantedPreflight else {
@@ -207,6 +228,7 @@ final class ChatController: ObservableObject {
         captureAdditionalScreens = []
         additionalScreenData = []
         capturedScreenNames = []
+        capturedDisplays = []
         isPreviewPresented = false
         screenContextState = .disabled
     }
@@ -313,6 +335,10 @@ final class ChatController: ObservableObject {
         let attachments = readyAttachments
         cancelAttachmentTasks()
         pendingAttachments = []
+        let screens = image.map { [$0] + additionalScreenData } ?? []
+        let displays = image == nil ? [] : capturedDisplays
+        // Marks need a capture to place them on; without one the model isn't told about them.
+        let markScreens = preferences.screenAnnotationsEnabled ? screens.count : 0
         let requestMessages = ChatRequestBuilder.messages(
             for: messages,
             firstImage: nil,
@@ -320,7 +346,7 @@ final class ChatController: ObservableObject {
             appendingImage: image,
             additionalImages: image == nil ? [] : additionalScreenData,
             appendingAttachments: attachments,
-            systemPrompt: KKCopy.systemPrompt(diagrams: preferences.renderDiagrams, customInstructions: preferences.customInstructions)
+            systemPrompt: systemPrompt(screens: markScreens)
         )
         let request = ChatCompletionRequest(model: configuration.model, messages: requestMessages, stream: true)
 
@@ -328,7 +354,8 @@ final class ChatController: ObservableObject {
         let generationID = UUID()
         activeGenerationID = generationID
         prompt = ""
-        messages.append(ChatMessage(role: .user, content: text, screenData: image, additionalScreenData: image == nil ? [] : additionalScreenData, screenNames: image == nil ? [] : capturedScreenNames, attachments: attachments))
+        messages.append(ChatMessage(role: .user, content: text, screenData: image, additionalScreenData: image == nil ? [] : additionalScreenData,
+            screenNames: image == nil ? [] : capturedScreenNames, screenDisplays: displays, attachments: attachments))
         let assistantID = UUID()
         var assistant = ChatMessage(id: assistantID, role: .assistant, content: "")
         assistant.generationStartedAt = .now
@@ -364,9 +391,20 @@ final class ChatController: ObservableObject {
                 guard let self else { return }
                 guard self.activeGenerationID == generationID else { return }
                 if let index = self.messages.firstIndex(where: { $0.id == assistantID }) { self.messages[index].isComplete = true }
-                self.generationState = .completed
-                self.currentGenerationTask = nil
-                self.checkAnswer(assistantID)
+                if markScreens > 0 {
+                    // Runs before the answer counts as finished, so Stop cancels it and the
+                    // follow-up capture and drawing canvas wait until the marks are placed.
+                    self.checkAnswer(assistantID)
+                    try await self.placeScreenAnnotations(for: assistantID, request: requestMessages, images: screens,
+                        displays: displays, configuration: configuration, generationID: generationID)
+                    guard self.activeGenerationID == generationID else { return }
+                    self.generationState = .completed
+                    self.currentGenerationTask = nil
+                } else {
+                    self.generationState = .completed
+                    self.currentGenerationTask = nil
+                    self.checkAnswer(assistantID)
+                }
             } catch is CancellationError {
                 guard let self else { return }
                 guard self.activeGenerationID == generationID else { return }
@@ -403,6 +441,7 @@ final class ChatController: ObservableObject {
         guard isStreaming else { return }
         let stoppedID = messages.last(where: { $0.role == .assistant })?.id
         defer { if let stoppedID { checkAnswer(stoppedID) } }
+        if let stoppedID { registerStoppedScreenAnnotations(stoppedID) }
         finishThinking()
         activeGenerationID = UUID()
         currentGenerationTask?.cancel()
@@ -422,12 +461,15 @@ final class ChatController: ObservableObject {
         currentCaptureTask?.cancel()
         activeCaptureID = UUID()
         if let lastIndex = messages.lastIndex(where: { $0.role == .assistant }) {
+            screenAnnotations.remove(messages[lastIndex].id)
             diagramTasks.removeValue(forKey: messages[lastIndex].id)?.cancel()
             equationTasks.removeValue(forKey: messages[lastIndex].id)?.cancel()
+            widgetTasks.removeValue(forKey: messages[lastIndex].id)?.cancel()
             messages.remove(at: lastIndex)
         }
         if messages.last?.role == .user { messages.removeLast() }
         capturedScreenNames = lastUser.screenNames
+        capturedDisplays = lastUser.screenDisplays
         additionalScreenData = lastUser.additionalScreenData
         screenContextState = lastUser.screenData.map(ScreenContextState.ready) ?? .disabled
         cancelAttachmentTasks()
@@ -441,7 +483,8 @@ final class ChatController: ObservableObject {
         messages.filter { !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !$0.attachments.isEmpty }
             .map { message in
                 let attached = message.attachments.map { "_Attached: \($0.filename) (\($0.detail))_" }
-                let body = ([message.content] + attached).filter { !$0.isEmpty }.joined(separator: "\n\n")
+                let content = message.role == .assistant ? AIAnnotationParser.stripping(message.content) : message.content
+                let body = ([content] + attached).filter { !$0.isEmpty }.joined(separator: "\n\n")
                 return "## \(message.role == .user ? "You" : "kk")\n\n\(body)"
             }
             .joined(separator: "\n\n")
@@ -502,9 +545,12 @@ final class ChatController: ObservableObject {
         for message in original {
             diagramTasks.removeValue(forKey: message.id)?.cancel()
             equationTasks.removeValue(forKey: message.id)?.cancel()
+            widgetTasks.removeValue(forKey: message.id)?.cancel()
         }
         diagramRepairs.reset()
         equationRepairs.reset()
+        widgetRepairs.reset()
+        screenAnnotations.hide()
         cancelEditing()
         failedRevision = nil
         let id = UUID()
@@ -546,7 +592,7 @@ final class ChatController: ObservableObject {
                         var answer = ChatMessage(id: original[answerIndex].id, role: .assistant, content: "")
                         answer.isComplete = false
                         answer.generationStartedAt = .now
-                        let request = ChatCompletionRequest(model: configuration.model, messages: ChatRequestBuilder.messages(for: Array(revised[...userIndex]), firstImage: nil, systemPrompt: KKCopy.systemPrompt(diagrams: self.preferences.renderDiagrams, customInstructions: self.preferences.customInstructions)), stream: true)
+                        let request = ChatCompletionRequest(model: configuration.model, messages: ChatRequestBuilder.messages(for: Array(revised[...userIndex]), firstImage: nil, systemPrompt: self.systemPrompt(screens: self.preferences.screenAnnotationsEnabled && revised[userIndex].screenData != nil ? 1 + revised[userIndex].additionalScreenData.count : 0)), stream: true)
                         for try await delta in apiClient.streamCompletion(request: request, configuration: configuration) {
                             try Task.checkCancellation()
                             guard self.revisionID == id else { return }
@@ -576,6 +622,7 @@ final class ChatController: ObservableObject {
                 self.revisionTask = nil
                 self.generationState = .completed
                 for message in revised where message.role == .assistant { self.checkAnswer(message.id) }
+                self.registerScreenAnnotations(in: revised)
             } catch {
                 guard self.revisionID == id, !Task.isCancelled else { return }
                 self.revisionPreview = nil
@@ -586,6 +633,142 @@ final class ChatController: ObservableObject {
                 self.generationState = .error((error as? KKError) ?? .streamFailed("Revision failed. The original conversation was kept. \(error.localizedDescription)"))
                 for message in self.messages where message.role == .assistant { self.checkAnswer(message.id) }
             }
+        }
+    }
+
+    private func systemPrompt(screens: Int) -> String {
+        KKCopy.systemPrompt(diagrams: preferences.renderDiagrams, generativeUI: preferences.generativeUIEnabled,
+                            screenAnnotations: screens, customInstructions: preferences.customInstructions)
+    }
+
+    // MARK: - Screen marks
+
+    /// Reads the finished answer's marks, has the model check them on its own capture, and shows
+    /// them. Errors in checking keep the first placement; cancellation (Stop) propagates.
+    private func placeScreenAnnotations(for messageID: UUID, request: [APIMessage], images: [Data], displays: [CapturedDisplay],
+                                        configuration: APIConfiguration, generationID: UUID) async throws {
+        guard let index = messages.firstIndex(where: { $0.id == messageID }) else { return }
+        let content = messages[index].content
+        let blocks = AIAnnotationParser.blocks(in: content)
+        guard !blocks.isEmpty else { return }
+        var marks = AIAnnotationParser.annotations(in: content).filter { $0.display < images.count }
+        let verify = preferences.verifyScreenAnnotations && !marks.isEmpty
+        screenAnnotations.register(AIAnnotationStore.Entry(messageID: messageID, marks: marks, displays: displays, images: images,
+            phase: verify ? .checking(pass: 1) : .ready(.skipped), codes: Set(blocks.map { MermaidExtractor.key($0.code) })))
+        guard !marks.isEmpty else { return }
+        var verification = AIAnnotationStore.Verification.skipped
+        if verify {
+            var corrected = false
+            rounds: for round in 1...Self.annotationCheckRounds {
+                screenAnnotations.update(messageID) { $0.phase = .checking(pass: round) }
+                let reply: String
+                do {
+                    reply = try await requestAnnotationCheck(marks, answer: content, request: request, images: images, displays: displays, configuration: configuration)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    try Task.checkCancellation()
+                    verification = corrected ? .corrected : .unverified("Couldn't check placement: \(error.localizedDescription)")
+                    break rounds
+                }
+                try Task.checkCancellation()
+                guard activeGenerationID == generationID else { return }
+                switch AIAnnotationParser.verdict(reply) {
+                case .confirmed:
+                    verification = corrected ? .corrected : .verified
+                    break rounds
+                case .corrected(let fixed):
+                    let valid = fixed.filter { $0.display < images.count }
+                    guard !valid.isEmpty else {
+                        verification = corrected ? .corrected : .unverified("The check didn't return usable marks.")
+                        break rounds
+                    }
+                    let moved = AIAnnotationParser.largestMove(from: marks, to: valid)
+                    marks = valid
+                    corrected = true
+                    verification = .corrected
+                    replaceScreenAnnotations(valid, in: messageID)
+                    // Small nudges don't need another look; large moves get one more round.
+                    if moved < 40 { break rounds }
+                case .unclear:
+                    verification = corrected ? .corrected : .unverified("The placement check was inconclusive.")
+                    break rounds
+                }
+            }
+        }
+        screenAnnotations.update(messageID) {
+            $0.marks = marks
+            $0.phase = .ready(verification)
+        }
+        screenAnnotations.show(messageID)
+    }
+
+    private func requestAnnotationCheck(_ marks: [AIAnnotation], answer: String, request: [APIMessage], images: [Data],
+                                        displays: [CapturedDisplay], configuration: APIConfiguration) async throws -> String {
+        let indices = Array(Set(marks.map(\.display))).sorted()
+        let widths = displays.map(\.frame.width)
+        // Drawn exactly as the user will see them: same colors, text size, and line weight.
+        let style = screenAnnotations.markStyle
+        let composites: [(Int, Data)] = try await Task.detached(priority: .userInitiated) {
+            let colored = AIAnnotationStore.colored(marks, mode: style.color, images: images)
+            return try indices.compactMap { index -> (Int, Data)? in
+                guard index < images.count, let image = ImageProcessor.cgImage(from: images[index]),
+                      let drawn = AIAnnotationRenderer.verificationImage(colored.filter { $0.display == index }, on: image,
+                        displayWidth: index < widths.count ? widths[index] : nil, markStyle: style) else { return nil }
+                return (index, try ImageProcessor.jpegData(from: drawn, longEdge: 2048, quality: 0.82))
+            }
+        }.value
+        guard !composites.isEmpty else { throw KKError.screenCaptureFailed("Couldn't draw the marks for checking.") }
+        var parts: [ContentPart] = [.text(KKCopy.screenAnnotationVerificationPrompt + (images.count > 1 ? " Each image is labeled with its display index." : "")
+            + " Marks tagged with an id are yours; any other drawings were made by the user.")]
+        for (index, data) in composites {
+            if images.count > 1 { parts.append(.text("Display \(index):")) }
+            parts.append(.imageURL("data:image/jpeg;base64,\(data.base64EncodedString())"))
+        }
+        let check = ChatCompletionRequest(model: configuration.model, messages: request + [
+            APIMessage(role: "assistant", content: .text(answer)),
+            APIMessage(role: "user", content: .parts(parts))
+        ], stream: true)
+        var reply = ""
+        for try await delta in apiClient.streamCompletion(request: check, configuration: configuration) {
+            try Task.checkCancellation()
+            if case .content(let text) = delta { reply += text }
+        }
+        return reply
+    }
+
+    private func replaceScreenAnnotations(_ marks: [AIAnnotation], in messageID: UUID) {
+        guard let index = messages.firstIndex(where: { $0.id == messageID }) else { return }
+        let updated = AIAnnotationParser.replacingBlocks(in: messages[index].content, with: marks)
+        messages[index].content = updated
+        screenAnnotations.update(messageID) { entry in
+            entry.marks = marks
+            entry.codes.formUnion(AIAnnotationParser.blocks(in: updated).map { MermaidExtractor.key($0.code) })
+        }
+    }
+
+    /// Answers whose marks weren't checked (stopped or revised) still get a card with Preview
+    /// and Show, without appearing on screen by themselves.
+    private func registerStoppedScreenAnnotations(_ messageID: UUID) {
+        if case .checking = screenAnnotations.entries[messageID]?.phase {
+            screenAnnotations.update(messageID) { $0.phase = .ready(.unverified("Stopped before checking placement.")) }
+            return
+        }
+        registerScreenAnnotations(in: messages, only: messageID, reason: "Stopped before checking placement.")
+    }
+
+    private func registerScreenAnnotations(in conversation: [ChatMessage], only: UUID? = nil, reason: String = "Not checked after revising.") {
+        guard preferences.screenAnnotationsEnabled else { return }
+        for (index, message) in conversation.enumerated() where message.role == .assistant && (only == nil || message.id == only) {
+            let blocks = AIAnnotationParser.blocks(in: message.content)
+            guard !blocks.isEmpty, index > 0 else { continue }
+            let codes = Set(blocks.map { MermaidExtractor.key($0.code) })
+            if let existing = screenAnnotations.entries[message.id], existing.codes.isSuperset(of: codes) { continue }
+            let user = conversation[index - 1]
+            let images = user.screenData.map { [$0] + user.additionalScreenData } ?? []
+            let marks = AIAnnotationParser.annotations(in: message.content).filter { $0.display < images.count }
+            screenAnnotations.register(AIAnnotationStore.Entry(messageID: message.id, marks: marks, displays: user.screenDisplays,
+                images: images, phase: .ready(marks.isEmpty ? .skipped : .unverified(reason)), codes: codes))
         }
     }
 
@@ -759,6 +942,55 @@ final class ChatController: ObservableObject {
               let updated = MathMarkdown.replacing(source, withBody: fix, in: messages[index].content) else { return false }
         messages[index].content = updated
         return true
+    }
+
+    // MARK: - Widgets
+
+    /// Fixes an interactive widget whose script failed, on the user's request. One hidden
+    /// request; a fix replaces the widget in the message, so copies and follow-ups use it too.
+    func repairWidget(_ code: String, error: String) {
+        guard !isStreaming, !isRevising, widgetRepairs.status(for: code) != .repairing else { return }
+        let key = MermaidExtractor.key(code)
+        guard let message = messages.last(where: { message in
+            message.role == .assistant && MermaidExtractor.fencedBlocks(in: message.content)
+                .contains { $0.language == GenerativeUI.language && MermaidExtractor.key($0.code) == key }
+        }) else { return }
+        let messageID = message.id
+        widgetTasks[messageID]?.cancel()
+        widgetRepairs.set(key, .repairing)
+        let configuration = preferences.inferenceConfiguration(apiKey: keychain.loadAPIKey() ?? "")
+        let question = messages.prefix { $0.id != messageID }.last(where: { $0.role == .user })?.content ?? ""
+        widgetTasks[messageID] = Task { [weak self, apiClient] in
+            var prompt = "This interactive widget fails when it runs.\n\nError:\n```\n\(error.prefix(1_000))\n```\n\nWidget:\n```kk-ui\n\(key.prefix(40_000))\n```"
+            let context = question.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !context.isEmpty { prompt += "\n\nThe widget is part of an answer to this question: \(context.prefix(600))" }
+            let request = ChatCompletionRequest(model: configuration.model, messages: [
+                APIMessage(role: "system", content: .text(KKCopy.widgetRepairPrompt)),
+                APIMessage(role: "user", content: .text(prompt))
+            ], stream: true)
+            var reply = ""
+            do {
+                for try await delta in apiClient.streamCompletion(request: request, configuration: configuration) {
+                    if case .content(let text) = delta { reply += text }
+                }
+            } catch {
+                guard let self, !Task.isCancelled else { return }
+                self.widgetRepairs.set(key, .failed(error.localizedDescription))
+                self.widgetTasks[messageID] = nil
+                return
+            }
+            guard let self, !Task.isCancelled else { return }
+            let fences = MermaidExtractor.fencedBlocks(in: reply)
+            let fixed = MermaidExtractor.key((fences.first { $0.language == GenerativeUI.language } ?? fences.first)?.code ?? "")
+            if !fixed.isEmpty, fixed != key, let index = self.messages.firstIndex(where: { $0.id == messageID }),
+               let updated = MermaidExtractor.replacing(key, with: fixed, in: self.messages[index].content, language: GenerativeUI.language) {
+                self.messages[index].content = updated
+                self.widgetRepairs.set(key, nil)
+            } else {
+                self.widgetRepairs.set(key, .failed("The model didn't return a corrected widget."))
+            }
+            self.widgetTasks[messageID] = nil
+        }
     }
 
     // MARK: - Attachments

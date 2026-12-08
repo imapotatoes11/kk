@@ -175,6 +175,29 @@ final class Preferences: ObservableObject {
     @Published var renderDiagrams: Bool { didSet { defaults.set(renderDiagrams, forKey: "renderDiagrams") } }
     @Published var repairDiagrams: Bool { didSet { defaults.set(repairDiagrams, forKey: "repairDiagrams") } }
     @Published var repairMath: Bool { didSet { defaults.set(repairMath, forKey: "repairMath") } }
+    /// Experimental: answers can include interactive ```kk-ui widgets, run in an offline sandbox.
+    @Published var generativeUIEnabled: Bool { didSet { defaults.set(generativeUIEnabled, forKey: "generativeUIEnabled") } }
+    /// Experimental: the model can mark places on the user's screen with ```kk-annotate blocks.
+    @Published var screenAnnotationsEnabled: Bool { didSet { defaults.set(screenAnnotationsEnabled, forKey: "screenAnnotationsEnabled") } }
+    @Published var screenMarkColor: ScreenMarkColor { didSet { defaults.set(screenMarkColor.rawValue, forKey: "screenMarkColor") } }
+    /// Multiplies the size of mark labels and badges.
+    @Published var screenMarkTextScale: Double {
+        didSet {
+            let clamped = min(ScreenMarkStyle.textScales.upperBound, max(ScreenMarkStyle.textScales.lowerBound, screenMarkTextScale))
+            if clamped != screenMarkTextScale { screenMarkTextScale = clamped; return }
+            defaults.set(screenMarkTextScale, forKey: "screenMarkTextScale")
+        }
+    }
+    /// Mark stroke width in points.
+    @Published var screenMarkLineWidth: Double {
+        didSet {
+            let clamped = min(ScreenMarkStyle.lineWidths.upperBound, max(ScreenMarkStyle.lineWidths.lowerBound, screenMarkLineWidth))
+            if clamped != screenMarkLineWidth { screenMarkLineWidth = clamped; return }
+            defaults.set(screenMarkLineWidth, forKey: "screenMarkLineWidth")
+        }
+    }
+    /// Sends the proposed marks back to the model once, drawn on the capture, to check placement.
+    @Published var verifyScreenAnnotations: Bool { didSet { defaults.set(verifyScreenAnnotations, forKey: "verifyScreenAnnotations") } }
     /// Bring keyboard focus back to the popup when an answer finishes streaming.
     @Published var focusOnAnswerComplete: Bool { didSet { defaults.set(focusOnAnswerComplete, forKey: "focusOnAnswerComplete") } }
     var attachmentOptions: AttachmentLoader.Options { AttachmentLoader.Options(pdfPageImageLimit: pdfPageImageLimit) }
@@ -207,6 +230,14 @@ final class Preferences: ObservableObject {
         repairDiagrams = defaults.object(forKey: "repairDiagrams") as? Bool ?? true
         repairMath = defaults.object(forKey: "repairMath") as? Bool ?? true
         focusOnAnswerComplete = defaults.object(forKey: "focusOnAnswerComplete") as? Bool ?? true
+        generativeUIEnabled = defaults.bool(forKey: "generativeUIEnabled")
+        screenAnnotationsEnabled = defaults.bool(forKey: "screenAnnotationsEnabled")
+        verifyScreenAnnotations = defaults.object(forKey: "verifyScreenAnnotations") as? Bool ?? true
+        screenMarkColor = ScreenMarkColor(rawValue: defaults.string(forKey: "screenMarkColor") ?? "") ?? .dynamic
+        let textScale = defaults.object(forKey: "screenMarkTextScale") as? Double ?? 1
+        screenMarkTextScale = min(ScreenMarkStyle.textScales.upperBound, max(ScreenMarkStyle.textScales.lowerBound, textScale))
+        let lineWidth = defaults.object(forKey: "screenMarkLineWidth") as? Double ?? 3
+        screenMarkLineWidth = min(ScreenMarkStyle.lineWidths.upperBound, max(ScreenMarkStyle.lineWidths.lowerBound, lineWidth))
         // Never trimmed on load: text saved with the limit off stays intact (see customInstructionsOverLimit).
         customInstructions = defaults.string(forKey: "customInstructions") ?? ""
         unlimitedCustomInstructions = defaults.bool(forKey: "unlimitedCustomInstructions")
@@ -304,6 +335,12 @@ final class Preferences: ObservableObject {
         repairMath = true
         focusOnAnswerComplete = true
         unlimitedCustomInstructions = false
+        generativeUIEnabled = false
+        screenAnnotationsEnabled = false
+        verifyScreenAnnotations = true
+        screenMarkColor = .dynamic
+        screenMarkTextScale = 1
+        screenMarkLineWidth = 3
     }
 
     private enum Keys {

@@ -11,12 +11,6 @@ struct MathFailureView: View {
 
     private var status: MathRepairStore.Status? { store.status(for: configuration.code) }
 
-    private var source: MarkdownCodeBlockStyleConfiguration {
-        var source = configuration
-        source.language = "latex"
-        return source
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             if status == .repairing {
@@ -28,7 +22,7 @@ struct MathFailureView: View {
             } else if !isStreaming {
                 notice
             }
-            DefaultCodeBlockStyle().makeBody(configuration: source)
+            CodeBlockView(code: configuration.code, language: "latex")
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }

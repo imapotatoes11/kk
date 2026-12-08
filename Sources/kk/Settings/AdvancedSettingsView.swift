@@ -108,10 +108,43 @@ struct AdvancedSettingsView: View {
             Section {
                 Toggle("Remove custom instructions character limit", isOn: $preferences.unlimitedCustomInstructions)
                 CustomInstructionsLimitWarning(preferences: preferences)
+                Toggle("Interactive widgets in answers", isOn: $preferences.generativeUIEnabled)
+                Toggle("Let the model point at your screen", isOn: $preferences.screenAnnotationsEnabled)
+                Group {
+                    Toggle("Check mark placement before showing", isOn: $preferences.verifyScreenAnnotations)
+                    Picker("Mark color", selection: $preferences.screenMarkColor) {
+                        ForEach(ScreenMarkColor.allCases) { color in
+                            if let fixed = color.fixed {
+                                Label { Text(color.title) } icon: { Image(systemName: "circle.fill").foregroundStyle(fixed.color) }.tag(color)
+                            } else {
+                                Text(color.title).tag(color)
+                            }
+                        }
+                    }
+                    .help("Dynamic uses red, or the most distinct accent color where red would blend into what's behind a mark.")
+                    Stepper(value: $preferences.screenMarkTextScale, in: ScreenMarkStyle.textScales, step: 0.1) {
+                        HStack {
+                            Text("Mark text size")
+                            Spacer()
+                            Text("\(Int((preferences.screenMarkTextScale * 100).rounded()))%").monospacedDigit().foregroundStyle(.secondary)
+                        }
+                    }
+                    .accessibilityValue("\(Int((preferences.screenMarkTextScale * 100).rounded())) percent")
+                    Stepper(value: $preferences.screenMarkLineWidth, in: ScreenMarkStyle.lineWidths, step: 0.5) {
+                        HStack {
+                            Text("Mark line weight")
+                            Spacer()
+                            Text(preferences.screenMarkLineWidth.formatted(.number.precision(.fractionLength(0...1))) + " pt").monospacedDigit().foregroundStyle(.secondary)
+                        }
+                    }
+                    .accessibilityValue("\(preferences.screenMarkLineWidth.formatted()) points")
+                }
+                .disabled(!preferences.screenAnnotationsEnabled)
+                .padding(.leading, 18)
             } header: {
                 Text("Experimental")
             } footer: {
-                Text("Lets custom instructions in Inference grow past \(KKCopy.customInstructionsLimit.formatted()) characters. They're sent with every question and follow-up, so long instructions add cost and latency and use up the model's context. Turning the limit back on never cuts longer instructions; they're sent in full until you shorten them.")
+                Text("Removing the limit lets custom instructions in Inference grow past \(KKCopy.customInstructionsLimit.formatted()) characters. They're sent with every question and follow-up, so long instructions add cost and latency and use up the model's context. Turning the limit back on never cuts longer instructions; they're sent in full until you shorten them.\n\nInteractive widgets let answers include small tools such as calculators, sliders, and quizzes. They run on your Mac in a sandbox with no network access and are written by your model, so treat them like any other answer.\n\nPointing lets the model draw boxes, arrows, and labels over your screen when a screen capture is attached; clicks pass through them. Checking placement sends your capture with the proposed marks back to your endpoint once more, which adds a request and a few seconds before marks appear.")
             }
 
             Section {

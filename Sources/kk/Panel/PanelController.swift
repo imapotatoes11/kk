@@ -42,6 +42,14 @@ final class PanelController: NSObject, NSWindowDelegate {
     var annotationLayerActive = false {
         didSet { applyWindowAppearance(); if isVisible { applyLayout() } }
     }
+    /// The model's marks are on screen. kk floats so it stays above them.
+    var screenMarksActive = false {
+        didSet { if oldValue != screenMarksActive { applyWindowAppearance() } }
+    }
+    /// Where kk moved to uncover the model's marks. Layout keeps it there until the marks are
+    /// hidden or the user moves or resizes kk.
+    private var dodgedFrame: NSRect?
+    private(set) var isPeeking = false
     private(set) var hasUserResized = false
 
     var isVisible: Bool { panel?.isVisible == true }
@@ -67,6 +75,8 @@ final class PanelController: NSObject, NSWindowDelegate {
     }
 
     func show(rootView: AnyView, on screen: NSScreen, cursorLocation: NSPoint? = nil) {
+        dodgedFrame = nil
+        setPeeking(false)
         endDrag(restoreLayout: false)
         stopFrameAnimation()
         self.screen = screen
@@ -106,6 +116,8 @@ final class PanelController: NSObject, NSWindowDelegate {
     }
 
     func hide() {
+        dodgedFrame = nil
+        setPeeking(false)
         earlyTyping.end()
         cancelPlacement()
         blankPlacement = nil
@@ -195,6 +207,7 @@ final class PanelController: NSObject, NSWindowDelegate {
 
     func expandToFit() {
         guard let panel, panel.isVisible else { return }
+        dodgedFrame = nil
         stopFrameAnimation()
         hasUserResized = false
         expandsToFit = true
@@ -204,6 +217,11 @@ final class PanelController: NSObject, NSWindowDelegate {
 
     private func applyLayout() {
         guard !isDragging, let panel, let screen = panel.screen ?? screen else { return }
+        if let dodgedFrame {
+            guard !isAnimatingLayout else { return }
+            setFrame(dodgedFrame, animated: panel.isVisible)
+            return
+        }
         let bounds = automaticBounds(on: screen)
         let openingWidth = min(preferences.openingWidth, bounds.width)
         let minHeight = min(max(minimumContentHeight, hasExpanded ? Self.minimumChatHeight : 0), UIConstants.panelMaxHeight, bounds.height)
@@ -294,6 +312,7 @@ final class PanelController: NSObject, NSWindowDelegate {
     }
 
     func windowWillStartLiveResize(_ notification: Notification) {
+        dodgedFrame = nil
         cancelPlacement()
         blankPlacement = nil
         endDrag(restoreLayout: false)
@@ -312,6 +331,7 @@ final class PanelController: NSObject, NSWindowDelegate {
     }
 
     func beginDrag() {
+        dodgedFrame = nil
         if blankPlacement != nil || expandsToFit { hasUserResized = true }
         expandsToFit = false
         cancelPlacement()
@@ -374,8 +394,49 @@ final class PanelController: NSObject, NSWindowDelegate {
     private func applyWindowAppearance() {
         panel?.appearance = preferences.appearance.nsAppearance
         // Setting isFloatingPanel can reset AppKit's window level, so apply the explicit level last.
-        panel?.isFloatingPanel = annotationLayerActive || preferences.alwaysOnTop
-        panel?.level = annotationLayerActive ? NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 2) : (preferences.alwaysOnTop ? .floating : .normal)
+        panel?.isFloatingPanel = annotationLayerActive || screenMarksActive || preferences.alwaysOnTop
+        panel?.level = annotationLayerActive ? NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 2)
+            : (preferences.alwaysOnTop || screenMarksActive ? .floating : .normal)
+    }
+
+    // MARK: - Screen marks
+
+    /// Moves kk so it doesn't cover `marks` (global screen rectangles), keeping its size when
+    /// possible. Returns false when some marks stay covered. Never fights a drag in progress.
+    @discardableResult
+    func dodge(avoiding marks: [CGRect]) -> Bool {
+        guard let panel, panel.isVisible, let screen = panel.screen ?? screen else { return true }
+        let current = animationTarget ?? panel.frame
+        guard marks.contains(where: { $0.insetBy(dx: -PanelDodging.clearance, dy: -PanelDodging.clearance).intersects(current) }) else { return true }
+        guard !isDragging else { return false }
+        let bounds = screen.visibleFrame.insetBy(dx: 8, dy: 8)
+        let minimum = NSSize(width: max(minimumSize.width, min(Self.minimumWidth, current.width)), height: max(minimumSize.height, min(Self.minimumChatHeight, current.height)))
+        let result = PanelDodging.frame(current: current, bounds: bounds, avoiding: marks, minimum: minimum)
+        guard result.frame != current else { return result.overlap == 0 }
+        cancelPlacement()
+        blankPlacement = nil
+        expandsToFit = false
+        stopFrameAnimation()
+        dodgedFrame = result.frame.integral
+        setFrame(result.frame, animated: true)
+        return result.overlap == 0
+    }
+
+    /// Lets normal layout place kk again, without moving it back.
+    func endDodge() {
+        dodgedFrame = nil
+    }
+
+    /// Fades kk almost out and lets clicks pass through, to see marks underneath it.
+    func setPeeking(_ peeking: Bool) {
+        guard let panel, isPeeking != peeking else { return }
+        isPeeking = peeking
+        panel.ignoresMouseEvents = peeking
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = reduceMotion ? 0 : 0.15
+            panel.animator().alphaValue = peeking ? 0.08 : 1
+        }
     }
 
     private func setFrame(_ target: NSRect, animated: Bool) {

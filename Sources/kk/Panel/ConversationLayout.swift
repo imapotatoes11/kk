@@ -10,7 +10,8 @@ enum ConversationLayout {
 
     static func preferredWidth(messages: [ChatMessage], minimum: CGFloat, textSize: CGFloat, maximum: CGFloat? = nil) -> CGFloat {
         let maximum = maximum ?? max(UIConstants.panelWidth, minimum)
-        let natural = messages.map { textWidth($0.content, fontSize: textSize) + 100 }.max() ?? minimum
+        // Mark coordinates render as a compact card, so their long JSON lines don't widen kk.
+        let natural = messages.map { textWidth(AIAnnotationParser.stripping($0.content), fontSize: textSize) + 100 }.max() ?? minimum
         return min(maximum, max(minimum, ceil(natural / 40) * 40))
     }
 

@@ -26,7 +26,8 @@ struct ConversationMessageRow: View {
                 }
             } else {
                 AssistantMessageView(message: shown,
-                    isStreaming: chat.isRevising ? !message.isComplete : chat.isStreaming && message.id == chat.messages.last?.id,
+                    // A finished answer renders as complete while its screen marks are checked.
+                    isStreaming: chat.isRevising ? !message.isComplete : chat.isStreaming && !message.isComplete && message.id == chat.messages.last?.id,
                     preferences: preferences, onCopy: onCopy,
                     onRetry: message.isComplete ? { chat.retry(responseID: message.id) } : nil,
                     onEdit: message.isComplete ? { chat.beginEditing(responseID: message.id) } : nil,

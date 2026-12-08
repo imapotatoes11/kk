@@ -31,8 +31,11 @@ final class AppState: ObservableObject {
     let panelController: PanelController
     let copyFeedback: CopyFeedbackController
     let annotations: AnnotationController
+    /// The model's marks on screen (experimental).
+    let screenMarks: AIAnnotationController
     private var deactivationObserver: AnyCancellable?
     private var iconSubscription: AnyCancellable?
+    private var screenMarksSubscription: AnyCancellable?
     private var captureScreens: [NSScreen] = []
     private var previousApplication: NSRunningApplication?
     var confirmChatDismissal: (() -> Bool)?
@@ -96,11 +99,16 @@ final class AppState: ObservableObject {
             captureService: captureService,
             apiClient: apiClient
         )
+        screenMarks = AIAnnotationController(store: chat.screenAnnotations, panelController: panelController,
+            placementCapture: { try await captureService.capturePlacementImage(displayID: $0) })
         panelController.onDismiss = { [weak self] in
             self?.dismissPanel()
         }
 
-        annotations.onActiveChange = { [weak self] active in self?.panelController.annotationLayerActive = active }
+        annotations.onActiveChange = { [weak self] active in
+            self?.panelController.annotationLayerActive = active
+            self?.screenMarks.orderOverlays()
+        }
         annotations.onFocusPopup = { [weak self] in
             self?.panelController.panel?.focusPrompt()
         }
@@ -120,18 +128,25 @@ final class AppState: ObservableObject {
         }
         chat.onSubmit = { [weak self] in
             self?.annotations.end()
+            self?.screenMarks.hide()
             self?.panelController.moveToBlankSpace()
         }
         chat.onPrepareFollowUp = { [weak self] in
             // Runs when an answer finishes or is stopped. The user may have moved on to another app.
             guard let self else { return }
-            self.prepareFollowUp(focusPopup: self.preferences.focusOnAnswerComplete)
+            // With the model's marks on screen, capture for a follow-up but don't put a drawing
+            // canvas (or a frozen screen) over the very things the marks point at. The pencil
+            // button switches to drawing.
+            self.prepareFollowUp(focusPopup: self.preferences.focusOnAnswerComplete, drawing: !self.screenMarks.isVisible)
         }
         chat.onPickFiles = { [weak self] in self?.presentAttachmentPicker() }
         chat.onAnnotate = { [weak self] in
             guard let self else { return }
             if self.annotations.canvasPanel != nil { self.annotations.focusDrawing() }
-            else { self.prepareFollowUp() }
+            else {
+                self.screenMarks.hide()
+                self.prepareFollowUp()
+            }
         }
         chat.preparePreview = { [weak self] data in self?.annotations.previewImage(fallback: data) ?? data }
         chat.prepareScreen = { [weak self] data in
@@ -155,6 +170,9 @@ final class AppState: ObservableObject {
 
         iconSubscription = preferences.$iconStyle.removeDuplicates().sink { style in
             if let image = style.image { NSApplication.shared.applicationIconImage = image }
+        }
+        screenMarksSubscription = preferences.$screenAnnotationsEnabled.removeDuplicates().dropFirst().sink { [weak self] enabled in
+            if !enabled { self?.screenMarks.hide() }
         }
         deactivationObserver = NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)
             .receive(on: RunLoop.main)
@@ -191,6 +209,7 @@ final class AppState: ObservableObject {
         permissionSetupWindows = [panelController.panel, settingsWindow, onboarding?.window].compactMap { $0 }.filter(\.isVisible)
         chat.suspendCaptureForPermissionSetup()
         annotations.suspend()
+        screenMarks.suspend()
         panelController.hide()
         for window in permissionSetupWindows { window.orderOut(nil) }
     }
@@ -203,6 +222,7 @@ final class AppState: ObservableObject {
         permissionSetupWindows.last?.makeKey()
         permissionSetupWindows = []
         annotations.resume()
+        screenMarks.resume()
         chat.resumeCaptureIfPermitted()
         if captureService.hasPassiveAccess { preferences.permissionSetupPending = false }
     }
@@ -295,6 +315,7 @@ final class AppState: ObservableObject {
         let settings = settingsWindow as? KKSettingsWindow
         if !settingsWasKeyWhenOpening { settings?.suppressAutomaticKey = true }
         annotations.end()
+        screenMarks.hide()
         chat.dismiss()
         captureScreens = []
         panelController.hide()
@@ -306,13 +327,15 @@ final class AppState: ObservableObject {
         }
     }
 
-    private func prepareFollowUp(focusPopup: Bool = true) {
+    private func prepareFollowUp(focusPopup: Bool = true, drawing: Bool = true) {
         guard panelController.isVisible, !permissionSetupActive else { return }
         captureScreens = DisplayResolver.captureScreens(mode: preferences.captureDisplayMode)
         guard let screen = captureScreens.first else { return }
-        annotations.begin(on: screen)
-        annotations.focusesPopupOnCapture = focusPopup
-        if settingsWindow?.isKeyWindow == true { annotations.suspend() }
+        if drawing {
+            annotations.begin(on: screen)
+            annotations.focusesPopupOnCapture = focusPopup
+            if settingsWindow?.isKeyWindow == true { annotations.suspend() }
+        }
         chat.beginCapture(for: screen, additionalScreens: Array(captureScreens.dropFirst()))
     }
 
@@ -323,6 +346,7 @@ final class AppState: ObservableObject {
             return
         }
         annotations.suspend()
+        screenMarks.suspend()
         NSApp.setActivationPolicy(.regular)
         let window: NSWindow
         if let existing = settingsWindow {
@@ -343,6 +367,8 @@ final class AppState: ObservableObject {
                     Self.refreshActivationPolicy()
                 }
                 if self.panelController.isVisible { self.annotations.resume() }
+                // Always clear the suspension, so marks shown later aren't held back.
+                self.screenMarks.resume()
             }
         window.level = .normal
         NSApp.activate(ignoringOtherApps: true)
@@ -351,13 +377,14 @@ final class AppState: ObservableObject {
 
     func copyAnswer(_ text: String) {
         guard !chat.isRevising else { return }
-        copyFeedback.copy(text, near: panelController.panel?.frame)
+        // Mark coordinates are for kk, not for pasting elsewhere.
+        copyFeedback.copy(AIAnnotationParser.stripping(text), near: panelController.panel?.frame)
     }
 
     @discardableResult
     func handleCopyShortcut() -> Bool {
         guard !chat.isRevising, preferences.copyShortcutAction != .disabled else { return false }
-        let answer = chat.messages.last(where: { $0.role == .assistant })?.content ?? ""
+        let answer = AIAnnotationParser.stripping(chat.messages.last(where: { $0.role == .assistant })?.content ?? "")
         let succeeded = copyFeedback.copy(answer, near: panelController.panel?.frame)
         if succeeded && preferences.copyShortcutAction == .copyAndClose { dismissPanel() }
         return true
@@ -366,6 +393,7 @@ final class AppState: ObservableObject {
     func replayOnboarding() {
         guard annotations.allowDiscard() else { return }
         annotations.end()
+        screenMarks.hide()
         chat.dismiss()
         captureScreens = []
         panelController.hide()

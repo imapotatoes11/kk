@@ -55,8 +55,8 @@ enum MermaidExtractor {
     }
 
     /// Replaces the first block whose code matches `original`, keeping the fence and its indent.
-    static func replacing(_ original: String, with replacement: String, in text: String) -> String? {
-        guard let block = blocks(in: text).first(where: { key($0.code) == key(original) }) else { return nil }
+    static func replacing(_ original: String, with replacement: String, in text: String, language: String = "mermaid") -> String? {
+        guard let block = fencedBlocks(in: text).first(where: { $0.language == language && key($0.code) == key(original) }) else { return nil }
         let lines = key(replacement).components(separatedBy: "\n").map { $0.isEmpty ? $0 : block.indent + $0 }
         var updated = text
         updated.replaceSubrange(block.codeRange, with: lines.joined(separator: "\n") + "\n")
