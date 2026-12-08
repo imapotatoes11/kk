@@ -153,6 +153,44 @@ final class ScreenAnnotationRenderingTests: XCTestCase {
         XCTAssertGreaterThan(outside.redComponent, 0.95, "Untouched pixels stay as captured")
     }
 
+    @MainActor
+    func testPreviewPopoverShowsMarksNearTheBottomOfTheCapture() async throws {
+        _ = NSApplication.shared
+        let panel = KKPanel(contentRect: CGRect(x: 80, y: 300, width: 460, height: 320),
+                            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        panel.orderFrontRegardless()
+        defer { panel.close() }
+        let anchor = try XCTUnwrap(panel.contentView)
+
+        for size in [CGSize(width: 1000, height: 650), CGSize(width: 650, height: 1000)] {
+            let capture = try ImageProcessor.jpegData(from: image(width: Int(size.width), height: Int(size.height)))
+            let mark = AIAnnotation(id: "1", display: 0, shape: .box(CGRect(x: 200, y: 780, width: 600, height: 100)), color: .blue)
+            let entry = AIAnnotationStore.Entry(messageID: UUID(), marks: [mark], displays: [], images: [capture],
+                                                phase: .ready(.verified), codes: [])
+            let content = NSHostingController(rootView: ScreenAnnotationPreview(entry: entry, marks: [mark]))
+            let popover = NSPopover()
+            popover.animates = false
+            popover.contentViewController = content
+            popover.show(relativeTo: CGRect(x: 240, y: 140, width: 50, height: 20), of: anchor, preferredEdge: .minY)
+            defer { popover.close() }
+
+            XCTAssertGreaterThan(popover.contentSize.height, 120, "The popover needs a viewport before its capture loads")
+            try await Task.sleep(for: .milliseconds(250))
+            let view = content.view
+            view.layoutSubtreeIfNeeded()
+            let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+            view.cacheDisplay(in: view.bounds, to: bitmap)
+            let showsMark = stride(from: 0, to: bitmap.pixelsHigh, by: 2).contains { y in
+                stride(from: 0, to: bitmap.pixelsWide, by: 4).contains { x in
+                    guard let pixel = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { return false }
+                    return pixel.blueComponent > 0.6 && pixel.blueComponent - pixel.redComponent > 0.35
+                }
+            }
+            XCTAssertTrue(showsMark, "The mark near the bottom of the \(Int(size.width))×\(Int(size.height)) capture should be visible")
+        }
+    }
+
     func testVerificationImageAddsRulersAndIDs() throws {
         let base = image(width: 1600, height: 1000, gray: 0.2)
         let marks = [AIAnnotation(id: "7", display: 0, shape: .arrow(from: CGPoint(x: 100, y: 100), to: CGPoint(x: 500, y: 500)), color: .red, label: "Here")]

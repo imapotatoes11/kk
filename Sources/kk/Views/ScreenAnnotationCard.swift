@@ -157,34 +157,48 @@ struct ScreenAnnotationPreview: View {
     /// The marks in the colors they're drawn in.
     let marks: [AIAnnotation]
     var markStyle = ScreenMarkStyle()
-    @State private var images: [NSImage] = []
+    @State private var images: [(display: Int, image: NSImage)]?
 
     var body: some View {
         let screen = NSScreen.main?.visibleFrame.size ?? CGSize(width: 1200, height: 800)
+        let padding: CGFloat = 14
         let maxWidth = min(720, screen.width * 0.6)
+        let viewportHeight = min(screen.height * 0.7, maxWidth * 0.75 + 2 * padding)
+        let maxImageHeight = viewportHeight - 2 * padding
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                ForEach(Array(images.enumerated()), id: \.offset) { index, image in
-                    if images.count > 1 { Text(entry.displays.indices.contains(index) ? entry.displays[index].name : "Display \(index + 1)").font(.caption).foregroundStyle(.secondary) }
-                    Image(nsImage: image)
-                        .resizable()
-                        .aspectRatio(image.size, contentMode: .fit)
-                        .frame(maxWidth: maxWidth)
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
-                        .accessibilityLabel("Screen capture with the model's marks")
+                if let images {
+                    if images.isEmpty {
+                        Text("Screen preview unavailable.").foregroundStyle(.secondary)
+                    }
+                    ForEach(images, id: \.display) { index, image in
+                        if images.count > 1 {
+                            Text(entry.displays.indices.contains(index) ? entry.displays[index].name : "Display \(index + 1)")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        let scale = min(maxWidth / image.size.width, maxImageHeight / image.size.height)
+                        Image(nsImage: image)
+                            .resizable()
+                            .frame(width: image.size.width * scale, height: image.size.height * scale)
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                            .accessibilityLabel("Screen capture with the model's marks")
+                    }
+                } else {
+                    ProgressView().controlSize(.small)
                 }
             }
-            .padding(14)
+            .frame(width: maxWidth, alignment: .leading)
+            .padding(padding)
         }
-        .frame(width: maxWidth + 28)
-        .frame(maxHeight: screen.height * 0.7)
+        // The popover takes its initial size before the rendered captures are available.
+        .frame(width: maxWidth + 2 * padding, height: viewportHeight)
         .task {
             images = entry.images.indices.compactMap { index in
                 let shown = marks.filter { $0.display == index }
                 guard !shown.isEmpty, let image = ImageProcessor.cgImage(from: entry.images[index]),
                       let drawn = AIAnnotationRenderer.preview(shown, on: image,
                         displayWidth: entry.displays.indices.contains(index) ? entry.displays[index].frame.width : nil, markStyle: markStyle) else { return nil }
-                return NSImage(cgImage: drawn, size: NSSize(width: drawn.width, height: drawn.height))
+                return (index, NSImage(cgImage: drawn, size: NSSize(width: drawn.width, height: drawn.height)))
             }
         }
     }
