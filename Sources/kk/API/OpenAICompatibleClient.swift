@@ -21,9 +21,10 @@ struct OpenAICompatibleClient: Sendable {
                     config.retryWithoutReasoning = attempt.trial
                 }
                 var emitted = false
+                var currentRequest = request
                 do {
                     do {
-                        for try await delta in streamOnce(request: request, configuration: config) {
+                        for try await delta in streamOnce(request: currentRequest, configuration: config) {
                             emitted = true
                             continuation.yield(delta)
                         }
@@ -35,12 +36,38 @@ struct OpenAICompatibleClient: Sendable {
                         case .server, .unauthorized, .rateLimited, .streamFailed, .invalidResponse: responseError = true
                         default: responseError = false
                         }
-                        guard responseError, !Task.isCancelled, !emitted,
-                              config.retryWithoutReasoning, config.reasoningEffort != nil else { throw error }
+                        guard responseError, !Task.isCancelled, !emitted else { throw error }
+
+                        // If the provider explicitly rejects tool definitions, retry once without them.
+                        if let tools = currentRequest.tools, !tools.isEmpty, Self.isToolsRejection(error) {
+                            currentRequest.tools = nil
+                            try Task.checkCancellation()
+                            do {
+                                for try await delta in streamOnce(request: currentRequest, configuration: config) {
+                                    emitted = true
+                                    continuation.yield(delta)
+                                }
+                                continuation.finish()
+                                return
+                            } catch {
+                                guard !Task.isCancelled, !emitted,
+                                      config.retryWithoutReasoning, config.reasoningEffort != nil else { throw error }
+                                await config.onReasoningFailure?()
+                                try Task.checkCancellation()
+                                config.reasoningEffort = nil
+                                for try await delta in streamOnce(request: currentRequest, configuration: config) {
+                                    continuation.yield(delta)
+                                }
+                                continuation.finish()
+                                return
+                            }
+                        }
+
+                        guard config.retryWithoutReasoning, config.reasoningEffort != nil else { throw error }
                         await config.onReasoningFailure?()
                         try Task.checkCancellation()
                         config.reasoningEffort = nil
-                        for try await delta in streamOnce(request: request, configuration: config) {
+                        for try await delta in streamOnce(request: currentRequest, configuration: config) {
                             continuation.yield(delta)
                         }
                     }
@@ -76,6 +103,7 @@ struct OpenAICompatibleClient: Sendable {
                     var rawLines: [String] = []
                     var emittedContent = false
                     var emittedAnswer = false
+                    var emittedToolCalls = false
                     var finished = false
 
                     func consumeLine(_ line: String) throws {
@@ -89,6 +117,7 @@ struct OpenAICompatibleClient: Sendable {
                             let emitted = try emit(event: event, continuation: continuation)
                             emittedContent = emittedContent || emitted.any
                             emittedAnswer = emittedAnswer || emitted.answer
+                            emittedToolCalls = emittedToolCalls || emitted.toolCalls
                         }
                     }
 
@@ -119,6 +148,7 @@ struct OpenAICompatibleClient: Sendable {
                                 let emitted = try emit(event: event, continuation: continuation)
                                 emittedContent = emittedContent || emitted.any
                                 emittedAnswer = emittedAnswer || emitted.answer
+                                emittedToolCalls = emittedToolCalls || emitted.toolCalls
                             }
                         }
                     }
@@ -129,13 +159,33 @@ struct OpenAICompatibleClient: Sendable {
                     if !emittedContent {
                         let rawData = Data(rawLines.joined(separator: "\n").utf8)
                         if let completion = try? JSONDecoder().decode(CompletionResponse.self, from: rawData),
-                           let content = completion.choices.first?.message.content,
-                           !content.isEmpty {
-                            if let reasoning = completion.choices.first?.message.reasoning, !reasoning.isEmpty {
-                                continuation.yield(.reasoning(reasoning))
+                           let message = completion.choices.first?.message {
+                            let hasContent = message.content?.isEmpty == false
+                            let hasToolCalls = message.toolCalls?.isEmpty == false
+                            if hasContent || hasToolCalls {
+                                if let reasoning = message.reasoning, !reasoning.isEmpty {
+                                    continuation.yield(.reasoning(reasoning))
+                                }
+                                if let content = message.content, !content.isEmpty {
+                                    continuation.yield(.content(content))
+                                    emittedAnswer = true
+                                }
+                                if let toolCalls = message.toolCalls, !toolCalls.isEmpty {
+                                    for (idx, call) in toolCalls.enumerated() {
+                                        let normalized = APIToolCallDelta(
+                                            index: call.index == 0 && idx > 0 ? idx : call.index,
+                                            id: call.id,
+                                            type: call.type,
+                                            name: call.name,
+                                            arguments: call.arguments
+                                        )
+                                        continuation.yield(.toolCallDelta(normalized))
+                                    }
+                                    emittedToolCalls = true
+                                }
+                            } else {
+                                throw KKError.invalidResponse
                             }
-                            continuation.yield(.content(content))
-                            emittedAnswer = true
                         } else if let apiError = try? JSONDecoder().decode(APIErrorResponse.self, from: rawData),
                                   let message = apiError.error?.message {
                             throw KKError.streamFailed(message)
@@ -144,7 +194,7 @@ struct OpenAICompatibleClient: Sendable {
                         }
                     }
 
-                    guard emittedAnswer else {
+                    guard emittedAnswer || emittedToolCalls else {
                         throw KKError.streamFailed("The provider returned thinking without an answer. Please retry.")
                     }
                     continuation.finish()
@@ -183,24 +233,41 @@ struct OpenAICompatibleClient: Sendable {
         return result
     }
 
-    private func emit(event: String, continuation: AsyncThrowingStream<CompletionDelta, Error>.Continuation) throws -> (any: Bool, answer: Bool) {
-        guard let data = event.data(using: .utf8) else { return (false, false) }
+    private func emit(event: String, continuation: AsyncThrowingStream<CompletionDelta, Error>.Continuation) throws -> (any: Bool, answer: Bool, toolCalls: Bool) {
+        guard let data = event.data(using: .utf8) else { return (false, false, false) }
         if let apiError = try? JSONDecoder().decode(APIErrorResponse.self, from: data),
            let message = apiError.error?.message {
             throw KKError.streamFailed(message)
         }
         guard let chunk = try? JSONDecoder().decode(StreamChunk.self, from: data),
-              let delta = chunk.choices.first?.delta else { return (false, false) }
+              let delta = chunk.choices.first?.delta else { return (false, false, false) }
         var emitted = false
+        var answer = false
+        var toolCalls = false
         if let reasoning = delta.reasoning, !reasoning.isEmpty {
             continuation.yield(.reasoning(reasoning))
             emitted = true
         }
         if let content = delta.content, !content.isEmpty {
             continuation.yield(.content(content))
-            return (true, true)
+            emitted = true
+            answer = true
         }
-        return (emitted, false)
+        if let calls = delta.toolCalls, !calls.isEmpty {
+            for call in calls {
+                continuation.yield(.toolCallDelta(call))
+            }
+            emitted = true
+            toolCalls = true
+        }
+        return (emitted, answer, toolCalls)
+    }
+
+    private static func isToolsRejection(_ error: Error) -> Bool {
+        guard case .server(let status, let message) = error as? KKError,
+              [400, 422].contains(status),
+              let lowered = message?.lowercased() else { return false }
+        return ["tool", "function calling", "functions"].contains(where: lowered.contains)
     }
 
     private func collect(_ bytes: URLSession.AsyncBytes) async throws -> Data {

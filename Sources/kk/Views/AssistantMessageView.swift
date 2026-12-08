@@ -13,6 +13,8 @@ struct AssistantMessageView: View {
 
     private var waiting: Bool { isStreaming && message.content.isEmpty }
     private var hasThinking: Bool { preferences.showThinking && !message.reasoning.isEmpty }
+    private var hasToolActivity: Bool { !message.toolActivities.isEmpty }
+    private var hasRunningTool: Bool { message.toolActivities.contains { $0.status.isRunning } }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -37,12 +39,15 @@ struct AssistantMessageView: View {
                         .padding(12)
                         .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
                 }
-            } else if waiting {
+            } else if waiting && !hasRunningTool {
                 HStack(spacing: 8) {
                     if showActivity { ThinkingGlyph().frame(width: 20, height: 16) }
                     Text("Working…").font(.system(size: 12)).foregroundStyle(.secondary)
                 }
                 .accessibilityLabel("Waiting for an answer")
+            }
+            if hasToolActivity {
+                ToolActivityView(activities: message.toolActivities)
             }
             if !message.content.isEmpty {
                 ResponseView(markdown: message.content, isStreaming: isStreaming, textSize: preferences.answerTextSize.points)
