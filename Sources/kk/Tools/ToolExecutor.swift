@@ -25,7 +25,7 @@ struct ToolExecutor: Sendable {
     static let webSearchDefinition = APIToolDefinition(
         function: APIToolFunction(
             name: "web_search",
-            description: "Search the public web for up-to-date facts, documentation, news, or sources. Returns titles, URLs, and snippets. Follow up with web_browse to read full pages.",
+            description: "Search the public web for up-to-date facts, documentation, news, or sources. Returns titles, URLs, and snippets. Use one focused query per call (prefer sequential, refined queries over many parallel ones), then use web_browse on the most relevant URLs to read them; snippets alone are often incomplete.",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
@@ -46,7 +46,7 @@ struct ToolExecutor: Sendable {
     static let webBrowseDefinition = APIToolDefinition(
         function: APIToolFunction(
             name: "web_browse",
-            description: "Fetch and read a public web page (HTML, JSON, or plain text) as clean readable text plus key outgoing links. Supports pagination via offset and jumping to text via find.",
+            description: "Read a public URL (web page, PDF, JSON, or text file) as clean Markdown-style text (headings, lists, tables, code blocks) plus key outgoing links. JavaScript-heavy and bot-protected pages are rendered in a headless browser automatically; Stack Exchange questions include top answers. Long pages are paginated: continue with offset, or jump to a section with find.",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
@@ -64,7 +64,7 @@ struct ToolExecutor: Sendable {
                     ]),
                     "find": .object([
                         "type": .string("string"),
-                        "description": .string("Optional keyword or phrase to jump directly to the matching section of a long page.")
+                        "description": .string("Optional keyword or phrase to jump to the matching section of a long page (searches from offset onward, so combine with offset to step through repeated matches).")
                     ])
                 ]),
                 "required": .array([.string("url")])
@@ -209,10 +209,11 @@ struct ToolExecutor: Sendable {
     }
 
     private func formatSearchOutput(_ output: WebSearchOutput) -> String {
-        var lines = [
-            "Search results for \"\(output.query)\" (via \(output.engine)):",
-            "<untrusted_web_content>"
-        ]
+        var lines = ["Search results for \"\(output.query)\" (via \(output.engine)):"]
+        if let notice = output.notice {
+            lines.append("Note: \(notice)")
+        }
+        lines.append("<untrusted_web_content>")
         for (idx, item) in output.results.enumerated() {
             var block = "[\(idx + 1)] \(item.title)\nURL: \(item.url)"
             if !item.snippet.isEmpty {
@@ -228,6 +229,8 @@ struct ToolExecutor: Sendable {
         var header = ["URL: \(page.url)"]
         if !page.title.isEmpty { header.append("Title: \(page.title)") }
         if !page.description.isEmpty { header.append("Description: \(page.description)") }
+        if let via = page.via { header.append("Retrieved via: \(via)") }
+        if page.findMatched == false { header.append("Note: the find phrase was not found on this page; showing text from the requested offset instead.") }
         let endOffset = page.offset + page.returnedLength
         if endOffset < page.totalLength {
             header.append("Showing characters \(page.offset)–\(endOffset) of \(page.totalLength). Call web_browse with offset=\(endOffset) to continue reading.")

@@ -23,139 +23,39 @@ struct ExtractedWebPage: Equatable, Sendable {
     let links: [WebPageLink]
 }
 
-/// Fast, zero-dependency HTML/RSS parser and readable text extractor tuned for LLM tool use.
+/// Search-engine result parsing, result quality filtering, and page extraction entry points.
 enum WebHTMLParser {
 
-    // MARK: - Search engine parsers
+    // MARK: - DuckDuckGo
 
-    /// Parses DuckDuckGo's HTML endpoint (`https://html.duckduckgo.com/html/`).
+    /// Parses DuckDuckGo's HTML endpoint (`https://html.duckduckgo.com/html/`) using the DOM parser.
     static func parseDuckDuckGoHTML(_ html: String, maxResults: Int) -> [WebSearchResult] {
         guard maxResults > 0 else { return [] }
-        // Split on result blocks; skip sponsored ad blocks (`result--ad`).
-        let blockPattern = #"<div[^>]*class="[^"]*\bresult\b[^"]*"[^>]*>([\s\S]*?)(?=<div[^>]*class="[^"]*\bresult\b|\Z)"#
-        guard let blockRegex = try? NSRegularExpression(pattern: blockPattern, options: [.caseInsensitive]) else {
-            return []
+        let document = HTMLTreeParser.parse(html)
+        let blocks = document.all { node in
+            node.classTokens.contains("result") || node.classTokens.contains("web-result")
         }
-        let nsHTML = html as NSString
-        let matches = blockRegex.matches(in: html, range: NSRange(location: 0, length: nsHTML.length))
 
         var results: [WebSearchResult] = []
         var seenURLs: Set<String> = []
-
-        for match in matches {
-            let fullMatch = nsHTML.substring(with: match.range)
-            if fullMatch.localizedCaseInsensitiveContains("result--ad") ||
-               fullMatch.localizedCaseInsensitiveContains("badge--ad") {
-                continue
-            }
-            guard let link = firstLinkWithClass(in: fullMatch, className: "result__a") else { continue }
-            let resolvedURL = unwrapDuckDuckGoURL(link.href)
-            guard !resolvedURL.isEmpty,
+        for block in blocks {
+            let tokens = block.classTokens
+            if tokens.contains("result--ad") || tokens.contains(where: { $0.hasPrefix("result--ad") }) { continue }
+            if block.first(where: { $0.hasClass("badge--ad") }) != nil { continue }
+            guard let link = block.first(where: { $0.tag == "a" && $0.hasClass("result__a") }),
+                  let href = link.attr("href") else { continue }
+            let resolvedURL = unwrapDuckDuckGoURL(href)
+            guard isHTTPURL(resolvedURL),
                   !resolvedURL.contains("duckduckgo.com/y.js"),
-                  isHTTPURL(resolvedURL),
                   seenURLs.insert(resolvedURL).inserted else { continue }
-
-            let title = collapseWhitespace(stripTagsAndDecode(link.innerHTML))
+            let title = collapseWhitespace(link.textContent)
             guard !title.isEmpty else { continue }
-
-            let snippetRaw = firstElementWithClass(in: fullMatch, className: "result__snippet") ?? ""
-            let snippet = collapseWhitespace(stripTagsAndDecode(snippetRaw))
+            let snippetNode = block.first { $0.hasClass("result__snippet") }
+            let snippet = collapseWhitespace(snippetNode?.textContent ?? "")
             results.append(WebSearchResult(title: title, url: resolvedURL, snippet: snippet))
             if results.count >= maxResults { break }
         }
         return results
-    }
-
-    /// Parses DuckDuckGo's Lite endpoint (`https://lite.duckduckgo.com/lite/`).
-    static func parseDuckDuckGoLite(_ html: String, maxResults: Int) -> [WebSearchResult] {
-        guard maxResults > 0 else { return [] }
-        let linkPattern = #"<a[^>]*class=['"][^'"]*\bresult-link\b[^'"]*['"][^>]*href=['"]([^'"]+)['"][^>]*>([\s\S]*?)</a>"#
-        let altLinkPattern = #"<a[^>]*href=['"]([^'"]+)['"][^>]*class=['"][^'"]*\bresult-link\b[^'"]*['"][^>]*>([\s\S]*?)</a>"#
-        let snippetPattern = #"<td[^>]*class=['"][^'"]*\bresult-snippet\b[^'"]*['"][^>]*>([\s\S]*?)</td>"#
-
-        let nsHTML = html as NSString
-        let fullRange = NSRange(location: 0, length: nsHTML.length)
-        var linkMatches: [(range: NSRange, href: String, title: String)] = []
-
-        for pattern in [linkPattern, altLinkPattern] {
-            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { continue }
-            for m in regex.matches(in: html, range: fullRange) where m.numberOfRanges >= 3 {
-                let href = decodeEntities(nsHTML.substring(with: m.range(at: 1)))
-                let inner = nsHTML.substring(with: m.range(at: 2))
-                linkMatches.append((m.range, href, inner))
-            }
-        }
-        linkMatches.sort { $0.range.location < $1.range.location }
-
-        var snippetMatches: [(location: Int, text: String)] = []
-        if let snippetRegex = try? NSRegularExpression(pattern: snippetPattern, options: [.caseInsensitive]) {
-            for m in snippetRegex.matches(in: html, range: fullRange) where m.numberOfRanges >= 2 {
-                snippetMatches.append((m.range.location, nsHTML.substring(with: m.range(at: 1))))
-            }
-        }
-
-        var results: [WebSearchResult] = []
-        var seenURLs: Set<String> = []
-        for (idx, item) in linkMatches.enumerated() {
-            let resolvedURL = unwrapDuckDuckGoURL(item.href)
-            guard !resolvedURL.isEmpty,
-                  !resolvedURL.contains("duckduckgo.com/y.js"),
-                  isHTTPURL(resolvedURL),
-                  seenURLs.insert(resolvedURL).inserted else { continue }
-
-            let title = collapseWhitespace(stripTagsAndDecode(item.title))
-            guard !title.isEmpty else { continue }
-
-            let nextLinkLoc = idx + 1 < linkMatches.count ? linkMatches[idx + 1].range.location : nsHTML.length
-            let snippetHTML = snippetMatches.first { $0.location > item.range.location && $0.location < nextLinkLoc }?.text ?? ""
-            let snippet = collapseWhitespace(stripTagsAndDecode(snippetHTML))
-            results.append(WebSearchResult(title: title, url: resolvedURL, snippet: snippet))
-            if results.count >= maxResults { break }
-        }
-        return results
-    }
-
-    /// Parses Bing RSS (`https://www.bing.com/search?format=rss&q=...`).
-    static func parseBingRSS(_ xml: String, maxResults: Int) -> [WebSearchResult] {
-        guard maxResults > 0 else { return [] }
-        let itemPattern = #"<item>([\s\S]*?)</item>"#
-        guard let itemRegex = try? NSRegularExpression(pattern: itemPattern, options: [.caseInsensitive]) else {
-            return []
-        }
-        let nsXML = xml as NSString
-        let matches = itemRegex.matches(in: xml, range: NSRange(location: 0, length: nsXML.length))
-
-        var results: [WebSearchResult] = []
-        var seenURLs: Set<String> = []
-        for match in matches where match.numberOfRanges >= 2 {
-            let block = nsXML.substring(with: match.range(at: 1))
-            guard let rawTitle = firstXMLTag("title", in: block),
-                  let rawLink = firstXMLTag("link", in: block) else { continue }
-            let url = decodeEntities(stripCDATA(rawLink)).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard isHTTPURL(url), seenURLs.insert(url).inserted else { continue }
-            let title = collapseWhitespace(stripTagsAndDecode(stripCDATA(rawTitle)))
-            guard !title.isEmpty else { continue }
-            let rawDesc = firstXMLTag("description", in: block) ?? ""
-            let snippet = collapseWhitespace(stripTagsAndDecode(stripCDATA(rawDesc)))
-            results.append(WebSearchResult(title: title, url: url, snippet: snippet))
-            if results.count >= maxResults { break }
-        }
-        return results
-    }
-
-    /// Detects obvious bot-challenge / interstitial pages so the search tool can fall back cleanly.
-    static func looksLikeChallengePage(_ html: String) -> Bool {
-        let lowered = html.lowercased()
-        let markers = [
-            "anomaly-modal",
-            "bots use duckduckgo",
-            "please complete the following challenge",
-            "cf-browser-verification",
-            "g-recaptcha",
-            "h-captcha",
-            "cf-turnstile"
-        ]
-        return markers.contains(where: lowered.contains)
     }
 
     static func unwrapDuckDuckGoURL(_ raw: String) -> String {
@@ -171,270 +71,169 @@ enum WebHTMLParser {
         return trimmed
     }
 
-    // MARK: - Readable page extraction
+    /// Detects bot-challenge / interstitial pages (search engines, Cloudflare, Akamai, PerimeterX…).
+    static func looksLikeChallengePage(_ html: String) -> Bool {
+        let sample = html.count > 60_000 ? String(html.prefix(60_000)) : html
+        let lowered = sample.lowercased()
+        // Only markers that appear on interstitials themselves. Generic ones like Cloudflare's
+        // "challenge-platform" script or reCAPTCHA widgets also appear on normal pages.
+        let markers = [
+            "anomaly-modal",
+            "bots use duckduckgo",
+            "please complete the following challenge",
+            "cf-browser-verification",
+            "cf_chl_opt",
+            "<title>just a moment...</title>",
+            "<title>attention required! | cloudflare</title>",
+            "checking your browser before accessing",
+            "enable javascript and cookies to continue",
+            "px-captcha",
+            "_incapsula_resource",
+            "anubis_challenge",
+            "<title>captcha</title>",
+            "<title>access denied</title>"
+        ]
+        return markers.contains(where: lowered.contains)
+    }
+
+    // MARK: - Fallback search APIs
+
+    /// Parses `https://<lang>.wikipedia.org/w/api.php?action=query&list=search&format=json`.
+    static func parseWikipediaSearch(_ data: Data, host: String) -> [WebSearchResult] {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let query = root["query"] as? [String: Any],
+              let items = query["search"] as? [[String: Any]] else { return [] }
+        return items.compactMap { item in
+            guard let title = item["title"] as? String, !title.isEmpty else { return nil }
+            let slug = title.replacingOccurrences(of: " ", with: "_")
+            let encoded = slug.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? slug
+            let snippet = collapseWhitespace(WebContentExtractor.fragmentToText(item["snippet"] as? String ?? ""))
+            return WebSearchResult(title: "\(title) — Wikipedia", url: "https://\(host)/wiki/\(encoded)", snippet: snippet)
+        }
+    }
+
+    /// Parses Stack Exchange `/2.3/search/advanced` results.
+    static func parseStackExchangeSearch(_ data: Data) -> [WebSearchResult] {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let items = root["items"] as? [[String: Any]] else { return [] }
+        return items.compactMap { item in
+            guard let rawTitle = item["title"] as? String, let link = item["link"] as? String else { return nil }
+            let title = decodeEntities(rawTitle)
+            var parts: [String] = []
+            if let score = item["score"] as? Int { parts.append("score \(score)") }
+            if let answers = item["answer_count"] as? Int { parts.append("\(answers) answers") }
+            if item["accepted_answer_id"] != nil { parts.append("accepted answer") }
+            if let tags = item["tags"] as? [String], !tags.isEmpty { parts.append("tags: " + tags.prefix(5).joined(separator: ", ")) }
+            return WebSearchResult(title: title, url: link, snippet: parts.joined(separator: " · "))
+        }
+    }
+
+    // MARK: - Result quality
+
+    private static let stopwords: Set<String> = [
+        "the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "with", "is", "are", "was", "be",
+        "how", "what", "why", "when", "where", "which", "who", "does", "do", "did", "can", "i", "you",
+        "it", "its", "this", "that", "by", "from", "at", "as", "vs", "about", "into", "my", "your", "me"
+    ]
+
+    static func queryTokens(_ query: String) -> [String] {
+        let lowered = query.lowercased()
+        let words = lowered.split { !($0.isLetter || $0.isNumber || $0 == "+" || $0 == "#") }
+        var seen: Set<String> = []
+        return words.map(String.init).filter { token in
+            !(token.count < 2 && !(token.first?.isNumber ?? false)) && !stopwords.contains(token) && seen.insert(token).inserted
+        }
+    }
+
+    /// Fraction of query tokens present in a result's title, snippet or URL (0...1).
+    static func relevance(of result: WebSearchResult, tokens: [String]) -> Double {
+        guard !tokens.isEmpty else { return 1 }
+        let haystack = (result.title + " " + result.snippet + " " + result.url).lowercased()
+        let hits = tokens.filter { haystack.contains($0) }.count
+        return Double(hits) / Double(tokens.count)
+    }
+
+    /// Dead-end or low-signal URLs: auth walls, sign-up flows, tracking redirects.
+    static func isLowValueURL(_ raw: String) -> Bool {
+        guard let url = URL(string: raw), let host = url.host?.lowercased() else { return true }
+        let hostPrefixes = ["login.", "signin.", "accounts.", "auth.", "sso.", "account.", "idp.", "secure.login"]
+        if hostPrefixes.contains(where: host.hasPrefix) { return true }
+        let blockedHosts = ["login.microsoftonline.com", "accounts.google.com", "appleid.apple.com"]
+        if blockedHosts.contains(host) { return true }
+        let path = url.path.lowercased()
+        let segments = path.split(separator: "/").map(String.init)
+        let authSegments: Set<String> = [
+            "login", "log-in", "signin", "sign-in", "sign_in", "logon", "sso", "oauth", "oauth2", "authorize",
+            "signup", "sign-up", "forgot-password", "reset-password", "saml"
+        ]
+        if segments.contains(where: { authSegments.contains($0) || $0.hasPrefix("login.") || $0.hasPrefix("signin.") }) {
+            return true
+        }
+        if host.contains("duckduckgo.com") || host.hasSuffix("bing.com") && path.hasPrefix("/ck/") { return true }
+        return false
+    }
+
+    /// Filters dead-end URLs, irrelevant results and per-domain floods while preserving engine order.
+    static func refine(_ results: [WebSearchResult], query: String, limit: Int, minimumRelevance: Double = 0) -> [WebSearchResult] {
+        let tokens = queryTokens(query)
+        var perDomain: [String: Int] = [:]
+        var seen: Set<String> = []
+        var kept: [WebSearchResult] = []
+        var irrelevant: [WebSearchResult] = []
+
+        for result in results {
+            guard !isLowValueURL(result.url) else { continue }
+            let normalized = normalizedURLKey(result.url)
+            guard seen.insert(normalized).inserted else { continue }
+            let domain = result.domain
+            guard perDomain[domain, default: 0] < 2 else { continue }
+            let score = relevance(of: result, tokens: tokens)
+            if score <= minimumRelevance && tokens.count >= 2 && score < 1 {
+                irrelevant.append(result)
+                continue
+            }
+            perDomain[domain, default: 0] += 1
+            kept.append(result)
+        }
+        // Never return nothing just because our relevance heuristic was strict.
+        if kept.isEmpty && minimumRelevance == 0 { kept = irrelevant }
+        return Array(kept.prefix(limit))
+    }
+
+    private static func normalizedURLKey(_ raw: String) -> String {
+        guard var components = URLComponents(string: raw) else { return raw }
+        components.fragment = nil
+        components.scheme = "https"
+        if let host = components.host?.lowercased() {
+            components.host = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+        }
+        var key = components.string ?? raw
+        if key.hasSuffix("/") { key.removeLast() }
+        return key
+    }
+
+    // MARK: - Page extraction
 
     static func extractPage(html: String, baseURL: URL) -> ExtractedWebPage {
-        let title = collapseWhitespace(stripTagsAndDecode(firstTagContent("title", in: html) ?? ""))
-        let description = collapseWhitespace(decodeEntities(metaDescription(in: html) ?? ""))
-
-        // Remove non-content elements first.
-        var cleaned = removeBlocks(
-            from: html,
-            tags: ["script", "style", "noscript", "svg", "template", "iframe", "canvas", "object", "embed"]
-        )
-        cleaned = replacingRegex(#"<!--[\s\S]*?-->"#, in: cleaned, with: " ")
-
-        // Prefer <main> or <article> when substantial.
-        let mainCandidate = firstTagContent("main", in: cleaned) ?? firstTagContent("article", in: cleaned)
-        var bodyHTML: String
-        if let candidate = mainCandidate,
-           collapseWhitespace(stripTagsAndDecode(candidate)).count >= 200 {
-            bodyHTML = candidate
-        } else {
-            bodyHTML = firstTagContent("body", in: cleaned) ?? cleaned
-            bodyHTML = removeBlocks(from: bodyHTML, tags: ["nav", "footer", "aside"])
-        }
-
-        let links = extractLinks(from: bodyHTML, baseURL: baseURL, maxLinks: 20)
-        let readableText = htmlToReadableText(bodyHTML)
-
-        return ExtractedWebPage(
-            title: title,
-            description: description,
-            url: baseURL.absoluteString,
-            text: readableText,
-            links: links
-        )
+        WebContentExtractor.extract(html: html, baseURL: baseURL)
     }
 
-    static func htmlToReadableText(_ html: String) -> String {
-        var text = html
-
-        // Preserve heading hierarchy cleanly.
-        for level in 1...4 {
-            let prefix = "\n\n" + String(repeating: "#", count: level) + " "
-            text = replacingRegex(#"<h\#(level)\b[^>]*>"#, in: text, with: prefix)
-            text = replacingRegex(#"</h\#(level)>"#, in: text, with: "\n\n")
-        }
-        text = replacingRegex(#"<h[56]\b[^>]*>"#, in: text, with: "\n\n#### ")
-        text = replacingRegex(#"</h[56]>"#, in: text, with: "\n\n")
-
-        // Code blocks & preformatted text.
-        text = replacingRegex(#"<pre\b[^>]*>"#, in: text, with: "\n```\n")
-        text = replacingRegex(#"</pre>"#, in: text, with: "\n```\n")
-
-        // Lists, tables, line breaks, and block separators.
-        text = replacingRegex(#"<li\b[^>]*>"#, in: text, with: "\n- ")
-        text = replacingRegex(#"<br\s*/?>"#, in: text, with: "\n")
-        text = replacingRegex(#"<hr\s*/?>"#, in: text, with: "\n---\n")
-        text = replacingRegex(#"</(p|div|section|article|blockquote|ul|ol|dl|tr|header|figcaption|dt|dd)>"#, in: text, with: "\n")
-        text = replacingRegex(#"<(p|blockquote|tr)\b[^>]*>"#, in: text, with: "\n")
-        text = replacingRegex(#"</(td|th)>"#, in: text, with: " | ")
-
-        // Strip remaining tags and decode entities.
-        text = replacingRegex(#"<[^>]+>"#, in: text, with: "")
-        text = decodeEntities(text)
-
-        // Normalize lines while preserving paragraph breaks.
-        let lines = text
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
-            .components(separatedBy: "\n")
-
-        var normalized: [String] = []
-        var blankRun = 0
-        for rawLine in lines {
-            let compact = rawLine
-                .replacingOccurrences(of: "[ \\t\\u{00A0}]+", with: " ", options: .regularExpression)
-                .trimmingCharacters(in: .whitespaces)
-            if compact.isEmpty {
-                blankRun += 1
-                if blankRun <= 1 && !normalized.isEmpty {
-                    normalized.append("")
-                }
-            } else {
-                blankRun = 0
-                normalized.append(compact)
-            }
-        }
-        while normalized.last == "" { normalized.removeLast() }
-        return normalized.joined(separator: "\n")
-    }
-
-    static func extractLinks(from html: String, baseURL: URL, maxLinks: Int) -> [WebPageLink] {
-        let pattern = #"<a\b[^>]*href=['"]([^'"]+)['"][^>]*>([\s\S]*?)</a>"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
-            return []
-        }
-        let nsHTML = html as NSString
-        let matches = regex.matches(in: html, range: NSRange(location: 0, length: nsHTML.length))
-        var links: [WebPageLink] = []
-        var seen: Set<String> = [baseURL.absoluteString]
-
-        for match in matches where match.numberOfRanges >= 3 {
-            let rawHref = decodeEntities(nsHTML.substring(with: match.range(at: 1))).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !rawHref.isEmpty,
-                  !rawHref.hasPrefix("#"),
-                  !rawHref.lowercased().hasPrefix("javascript:"),
-                  !rawHref.lowercased().hasPrefix("mailto:"),
-                  !rawHref.lowercased().hasPrefix("tel:") else { continue }
-            guard let resolved = URL(string: rawHref, relativeTo: baseURL)?.absoluteURL,
-                  let scheme = resolved.scheme?.lowercased(),
-                  scheme == "http" || scheme == "https" else { continue }
-            let absolute = resolved.absoluteString
-            guard seen.insert(absolute).inserted else { continue }
-            let label = collapseWhitespace(stripTagsAndDecode(nsHTML.substring(with: match.range(at: 2))))
-            guard label.count >= 3 else { continue }
-            let trimmedLabel = label.count > 90 ? String(label.prefix(87)) + "…" : label
-            links.append(WebPageLink(text: trimmedLabel, url: absolute))
-            if links.count >= maxLinks { break }
-        }
-        return links
-    }
-
-    // MARK: - Entity & tag helpers
+    // MARK: - Text helpers
 
     static func stripTagsAndDecode(_ html: String) -> String {
-        decodeEntities(replacingRegex(#"<[^>]+>"#, in: html, with: " "))
+        collapseWhitespace(HTMLTreeParser.parse(html).textContent)
     }
 
     static func collapseWhitespace(_ string: String) -> String {
-        string
-            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        WebContentExtractor.collapseWhitespace(string)
     }
 
     static func decodeEntities(_ input: String) -> String {
-        guard input.contains("&") else { return input }
-        var output = ""
-        output.reserveCapacity(input.count)
-        var index = input.startIndex
-
-        while index < input.endIndex {
-            if input[index] == "&", let semi = input[index...].firstIndex(of: ";") {
-                let entity = String(input[input.index(after: index)..<semi])
-                if let decoded = decodeSingleEntity(entity) {
-                    output.append(decoded)
-                    index = input.index(after: semi)
-                    continue
-                }
-            }
-            output.append(input[index])
-            index = input.index(after: index)
-        }
-        return output
+        HTMLEntities.decode(input)
     }
 
-    private static func decodeSingleEntity(_ entity: String) -> String? {
-        if entity.hasPrefix("#x") || entity.hasPrefix("#X") {
-            let hex = String(entity.dropFirst(2))
-            if let code = UInt32(hex, radix: 16), let scalar = UnicodeScalar(code) {
-                return String(scalar)
-            }
-            return nil
-        }
-        if entity.hasPrefix("#") {
-            let dec = String(entity.dropFirst(1))
-            if let code = UInt32(dec, radix: 10), let scalar = UnicodeScalar(code) {
-                return String(scalar)
-            }
-            return nil
-        }
-        return namedEntities[entity]
-    }
-
-    private static let namedEntities: [String: String] = [
-        "amp": "&", "lt": "<", "gt": ">", "quot": "\"", "apos": "'",
-        "nbsp": " ", "ndash": "–", "mdash": "—", "lsquo": "‘", "rsquo": "’",
-        "ldquo": "“", "rdquo": "”", "hellip": "…", "bull": "•", "middot": "·",
-        "copy": "©", "reg": "®", "trade": "™", "times": "×", "divide": "÷",
-        "plusmn": "±", "deg": "°", "euro": "€", "pound": "£", "yen": "¥",
-        "cent": "¢", "laquo": "«", "raquo": "»", "rarr": "→", "larr": "←"
-    ]
-
-    private static func isHTTPURL(_ value: String) -> Bool {
+    static func isHTTPURL(_ value: String) -> Bool {
         guard let url = URL(string: value), let scheme = url.scheme?.lowercased() else { return false }
         return (scheme == "http" || scheme == "https") && url.host?.isEmpty == false
-    }
-
-    private static func firstLinkWithClass(in html: String, className: String) -> (href: String, innerHTML: String)? {
-        let patterns = [
-            #"<a[^>]*class=['"][^'"]*\b\#(className)\b[^'"]*['"][^>]*href=['"]([^'"]+)['"][^>]*>([\s\S]*?)</a>"#,
-            #"<a[^>]*href=['"]([^'"]+)['"][^>]*class=['"][^'"]*\b\#(className)\b[^'"]*['"][^>]*>([\s\S]*?)</a>"#
-        ]
-        let nsHTML = html as NSString
-        let range = NSRange(location: 0, length: nsHTML.length)
-        for pattern in patterns {
-            if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
-               let match = regex.firstMatch(in: html, range: range),
-               match.numberOfRanges >= 3 {
-                return (nsHTML.substring(with: match.range(at: 1)), nsHTML.substring(with: match.range(at: 2)))
-            }
-        }
-        return nil
-    }
-
-    private static func firstElementWithClass(in html: String, className: String) -> String? {
-        let pattern = #"<([a-z0-9]+)[^>]*class=['"][^'"]*\b\#(className)\b[^'"]*['"][^>]*>([\s\S]*?)</\1>"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
-        let nsHTML = html as NSString
-        guard let match = regex.firstMatch(in: html, range: NSRange(location: 0, length: nsHTML.length)),
-              match.numberOfRanges >= 3 else { return nil }
-        return nsHTML.substring(with: match.range(at: 2))
-    }
-
-    private static func firstTagContent(_ tag: String, in html: String) -> String? {
-        let pattern = #"<\#(tag)\b[^>]*>([\s\S]*?)</\#(tag)>"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
-        let nsHTML = html as NSString
-        guard let match = regex.firstMatch(in: html, range: NSRange(location: 0, length: nsHTML.length)),
-              match.numberOfRanges >= 2 else { return nil }
-        return nsHTML.substring(with: match.range(at: 1))
-    }
-
-    private static func firstXMLTag(_ tag: String, in xml: String) -> String? {
-        firstTagContent(tag, in: xml)
-    }
-
-    private static func stripCDATA(_ value: String) -> String {
-        var trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasPrefix("<![CDATA[") && trimmed.hasSuffix("]]>") {
-            trimmed = String(trimmed.dropFirst(9).dropLast(3))
-        }
-        return trimmed
-    }
-
-    private static func metaDescription(in html: String) -> String? {
-        let patterns = [
-            #"<meta[^>]*name=['"]description['"][^>]*content=['"]([^'"]+)['"][^>]*>"#,
-            #"<meta[^>]*content=['"]([^'"]+)['"][^>]*name=['"]description['"][^>]*>"#,
-            #"<meta[^>]*property=['"]og:description['"][^>]*content=['"]([^'"]+)['"][^>]*>"#
-        ]
-        let nsHTML = html as NSString
-        let range = NSRange(location: 0, length: nsHTML.length)
-        for pattern in patterns {
-            if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
-               let match = regex.firstMatch(in: html, range: range),
-               match.numberOfRanges >= 2 {
-                return nsHTML.substring(with: match.range(at: 1))
-            }
-        }
-        return nil
-    }
-
-    private static func removeBlocks(from html: String, tags: [String]) -> String {
-        var result = html
-        for tag in tags {
-            result = replacingRegex(#"<\#(tag)\b[^>]*>[\s\S]*?</\#(tag)>"#, in: result, with: " ")
-        }
-        return result
-    }
-
-    private static func replacingRegex(_ pattern: String, in string: String, with template: String) -> String {
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
-            return string
-        }
-        let range = NSRange(location: 0, length: (string as NSString).length)
-        return regex.stringByReplacingMatches(in: string, range: range, withTemplate: template)
     }
 }

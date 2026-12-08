@@ -70,77 +70,225 @@ final class WebSearchToolTests: XCTestCase {
         XCTAssertEqual(results[1].snippet, "Release notes \"latest\" SDKs.")
     }
 
-    func testDuckDuckGoLiteAndBingRSSParsers() {
-        let liteHTML = """
-        <table>
-          <tr><td><a class='result-link' href='//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fa'>Example A</a></td></tr>
-          <tr><td class='result-snippet'>Snippet for A &amp; more.</td></tr>
-        </table>
-        """
-        let lite = WebHTMLParser.parseDuckDuckGoLite(liteHTML, maxResults: 3)
-        XCTAssertEqual(lite.count, 1)
-        XCTAssertEqual(lite[0].url, "https://example.org/a")
-        XCTAssertEqual(lite[0].snippet, "Snippet for A & more.")
+    func testSearchCachingAvoidsRepeatRequests() async throws {
+        let session = makeMockSession()
+        defer { session.invalidateAndCancel() }
+        let service = WebSearchService(session: session)
 
-        let rss = """
-        <rss><channel>
-          <item>
-            <title><![CDATA[Python 3.13 Release]]></title>
-            <link>https://docs.python.org/3.13/</link>
-            <description>What&#x27;s new in Python 3.13.</description>
-          </item>
-        </channel></rss>
-        """
-        let bing = WebHTMLParser.parseBingRSS(rss, maxResults: 3)
-        XCTAssertEqual(bing.count, 1)
-        XCTAssertEqual(bing[0].title, "Python 3.13 Release")
-        XCTAssertEqual(bing[0].url, "https://docs.python.org/3.13/")
-        XCTAssertEqual(bing[0].snippet, "What's new in Python 3.13.")
+        WebMockProtocol.handler = { req in
+            guard req.url?.host?.contains("duckduckgo.com") == true else { return (404, [:], "") }
+            let html = """
+            <div class="result results_links web-result"><div class="links_main result__body">
+              <h2 class="result__title"><a rel="nofollow" class="result__a" href="https://swift.org/swift6">Swift 6 Overview</a></h2>
+              <a class="result__snippet" href="https://swift.org/swift6">Data race safety by <b>default</b>.</a>
+            </div></div>
+            """
+            return (200, ["Content-Type": "text/html; charset=utf-8"], html)
+        }
+
+        let first = try await service.search(query: "swift 6 overview", maxResults: 4)
+        XCTAssertEqual(first.engine, "DuckDuckGo")
+        XCTAssertFalse(first.fromCache)
+        XCTAssertNil(first.notice)
+        XCTAssertEqual(first.results.count, 1)
+        XCTAssertEqual(first.results[0].snippet, "Data race safety by default.")
+        XCTAssertEqual(WebMockProtocol.recordedRequests.count, 1)
+        XCTAssertEqual(WebMockProtocol.recordedRequests[0].value(forHTTPHeaderField: "User-Agent"), WebSearchService.browserUserAgent)
+
+        let cached = try await service.search(query: "Swift 6 Overview", maxResults: 4)
+        XCTAssertTrue(cached.fromCache)
+        XCTAssertEqual(WebMockProtocol.recordedRequests.count, 1)
     }
 
-    func testSearchFallbackChainUserAgentAndCaching() async throws {
+    func testSearchFallsBackToReferenceAPIsWhenDuckDuckGoThrottlesAndOpensCircuit() async throws {
         let session = makeMockSession()
         defer { session.invalidateAndCancel() }
         let service = WebSearchService(session: session)
 
         WebMockProtocol.handler = { req in
             let host = req.url?.host ?? ""
-            if host.contains("html.duckduckgo.com") {
+            if host.contains("duckduckgo.com") {
                 return (202, ["Content-Type": "text/html"], "<html>anomaly-modal</html>")
             }
-            if host.contains("lite.duckduckgo.com") {
-                return (503, ["Content-Type": "text/html"], "")
-            }
-            if host.contains("bing.com") {
-                let xml = """
-                <rss><channel><item>
-                  <title>Swift 6 Overview</title>
-                  <link>https://swift.org/swift6</link>
-                  <description>Data race safety by default.</description>
-                </item></channel></rss>
+            if host == "en.wikipedia.org" {
+                let json = """
+                {"query":{"search":[
+                  {"title":"Structured concurrency","snippet":"<span class=\\"searchmatch\\">Structured</span> concurrency in Swift &amp; Kotlin"},
+                  {"title":"Taylor Swift","snippet":"American singer"}
+                ]}}
                 """
-                return (200, ["Content-Type": "application/rss+xml"], xml)
+                return (200, ["Content-Type": "application/json"], json)
+            }
+            if host == "api.stackexchange.com" {
+                let json = """
+                {"items":[{"title":"How does Swift structured concurrency cancel child tasks?","link":"https://stackoverflow.com/questions/1/x","score":12,"answer_count":2,"accepted_answer_id":5,"tags":["swift","concurrency"]}]}
+                """
+                return (200, ["Content-Type": "application/json"], json)
             }
             return (404, [:], "")
         }
 
-        let first = try await service.search(query: "swift 6 overview", maxResults: 4)
-        XCTAssertEqual(first.engine, "Bing")
-        XCTAssertFalse(first.fromCache)
-        XCTAssertEqual(first.results.count, 1)
-        XCTAssertEqual(first.results[0].url, "https://swift.org/swift6")
+        let first = try await service.search(query: "swift structured concurrency", maxResults: 4)
+        XCTAssertEqual(first.engine, "Wikipedia + Stack Exchange (fallback)")
+        XCTAssertNotNil(first.notice)
+        XCTAssertEqual(first.results.map(\.url), [
+            "https://en.wikipedia.org/wiki/Structured_concurrency",
+            "https://stackoverflow.com/questions/1/x"
+        ])
+        XCTAssertEqual(first.results[0].snippet, "Structured concurrency in Swift & Kotlin")
+        XCTAssertTrue(first.results[1].snippet.contains("accepted answer"))
 
-        // Verify realistic browser User-Agent header was sent with no API key headers.
-        XCTAssertEqual(WebMockProtocol.recordedRequests.count, 3)
+        // No Bing (or other junk-prone engine) is contacted, and nothing carries an API key.
+        let hosts = WebMockProtocol.recordedRequests.compactMap { $0.url?.host }
+        XCTAssertFalse(hosts.contains { $0.contains("bing.com") })
         for req in WebMockProtocol.recordedRequests {
-            XCTAssertEqual(req.value(forHTTPHeaderField: "User-Agent"), WebSearchService.browserUserAgent)
             XCTAssertNil(req.value(forHTTPHeaderField: "Authorization"))
         }
 
-        // Second identical search hits in-memory cache without network requests.
-        let cached = try await service.search(query: "Swift 6 Overview", maxResults: 4)
-        XCTAssertTrue(cached.fromCache)
-        XCTAssertEqual(WebMockProtocol.recordedRequests.count, 3)
+        // The circuit breaker skips DuckDuckGo entirely on the next (uncached) search.
+        let ddgCount = { WebMockProtocol.recordedRequests.filter { $0.url?.host?.contains("duckduckgo") == true }.count }
+        let before = ddgCount()
+        _ = try await service.search(query: "swift concurrency cancellation", maxResults: 3)
+        XCTAssertEqual(before, ddgCount())
+    }
+
+    func testResultRefinementDropsLoginPagesDomainFloodsAndDuplicates() {
+        let results = [
+            WebSearchResult(title: "Sign in to your account", url: "https://login.microsoftonline.com/common/oauth2", snippet: "swift"),
+            WebSearchResult(title: "Swift actors guide", url: "https://www.example.com/swift/actors", snippet: "actors in swift"),
+            WebSearchResult(title: "Swift actors guide", url: "https://example.com/swift/actors/", snippet: "dupe"),
+            WebSearchResult(title: "Swift actors part 2", url: "https://example.com/swift/actors-2", snippet: "swift actors"),
+            WebSearchResult(title: "Swift actors part 3", url: "https://example.com/swift/actors-3", snippet: "swift actors"),
+            WebSearchResult(title: "SSO portal", url: "https://corp.example.org/sso/start", snippet: "swift actors"),
+            WebSearchResult(title: "Actors in Swift", url: "https://swift.org/actors", snippet: "Swift actors")
+        ]
+        let refined = WebHTMLParser.refine(results, query: "swift actors", limit: 8)
+        XCTAssertEqual(refined.map(\.url), [
+            "https://www.example.com/swift/actors",
+            "https://example.com/swift/actors-2",
+            "https://swift.org/actors"
+        ])
+    }
+
+    func testSearchPacingSerializesConcurrentSearches() async throws {
+        let session = makeMockSession()
+        defer { session.invalidateAndCancel() }
+        let service = WebSearchService(session: session, searchPacing: 0.3)
+        WebMockProtocol.handler = { _ in
+            let html = """
+            <div class="result"><a class="result__a" href="https://example.com/p">Pacing test result</a>
+            <a class="result__snippet">pacing test</a></div>
+            """
+            return (200, ["Content-Type": "text/html"], html)
+        }
+        let start = Date()
+        async let a = service.search(query: "pacing test one")
+        async let b = service.search(query: "pacing test two")
+        async let c = service.search(query: "pacing test three")
+        _ = try await (a, b, c)
+        // Three searches with a 0.3s minimum gap take at least ~0.6s in total.
+        XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(start), 0.55)
+    }
+
+    func testDOMExtractionDropsChromeKeepsTablesCodeAndLists() {
+        let html = """
+        <!doctype html><html><head><title>Guide &amp; Notes</title>
+        <script type="application/ld+json">{"@type":"Article"}</script></head>
+        <body class="has-sidebar">
+          <header class="site-header"><a href="/">Home</a><a href="/blog">Blog</a></header>
+          <div id="cookie-banner">We use cookies <button>Accept</button></div>
+          <div class="layout">
+            <div class="content">
+              <h1>Install Guide</h1>
+              <p>First paragraph with <a href="/x">a link</a>, commas, and detail about the install process.
+              <p>Second paragraph — implicitly closed, still parsed, with more detail about configuration.
+              <ul><li>Step one<li>Step two<ul><li>Nested</li></ul></ul>
+              <table><tr><th>Name</th><th>Value</th></tr><tr><td>alpha</td><td>1 | 2</td></tr></table>
+              <pre><code class="language-python">def f(x):
+            return x * 2</code></pre>
+              <span class="hidden md:inline">Desktop-only text</span>
+              <span class="sr-only">(opens in a new tab)</span>
+              <p style="display: none">Invisible</p>
+            </div>
+            <div class="sidebar related"><a href="/a">Related A</a><a href="/b">Related B</a><a href="/c">Related C</a><a href="/d">Related D</a></div>
+          </div>
+          <footer>Copyright</footer>
+        </body></html>
+        """
+        let page = WebContentExtractor.extract(html: html, baseURL: URL(string: "https://docs.example.com/guide")!)
+        XCTAssertEqual(page.title, "Guide & Notes")
+        let text = page.text
+        XCTAssertTrue(text.contains("# Install Guide"), text)
+        XCTAssertTrue(text.contains("- Step one\n- Step two\n  - Nested"), text)
+        XCTAssertTrue(text.contains("| Name | Value |\n| --- | --- |\n| alpha | 1 \\| 2 |"), text)
+        XCTAssertTrue(text.contains("```python\ndef f(x):\n    return x * 2\n```"), text)
+        XCTAssertTrue(text.contains("Second paragraph — implicitly closed"), text)
+        XCTAssertTrue(text.contains("Desktop-only text"), text)
+        for noise in ["cookies", "Accept", "Related A", "Copyright", "Invisible", "opens in a new tab", "Blog"] {
+            XCTAssertFalse(text.contains(noise), "unexpected \(noise) in:\n\(text)")
+        }
+    }
+
+    func testStackExchangeAndGitHubFastPathsAndPDFDetection() async throws {
+        XCTAssertEqual(WebSearchService.stackExchangeTarget(URL(string: "https://stackoverflow.com/questions/38937/some-title")!)?.site, "stackoverflow")
+        XCTAssertEqual(WebSearchService.stackExchangeTarget(URL(string: "https://math.stackexchange.com/q/12")!)?.site, "math")
+        XCTAssertNil(WebSearchService.stackExchangeTarget(URL(string: "https://stackoverflow.com/users/1")!))
+        XCTAssertEqual(
+            WebSearchService.githubRawURL(URL(string: "https://github.com/apple/swift/blob/main/docs/README.md")!)?.absoluteString,
+            "https://raw.githubusercontent.com/apple/swift/main/docs/README.md"
+        )
+        XCTAssertNil(WebSearchService.validatePublicURL(URL(string: "https://www.fdic.gov/")!))
+
+        let session = makeMockSession()
+        defer { session.invalidateAndCancel() }
+        let service = WebSearchService(session: session)
+        WebMockProtocol.handler = { req in
+            let url = req.url!.absoluteString
+            if url.contains("/questions/38937/answers") {
+                return (200, ["Content-Type": "application/json"], """
+                {"items":[
+                  {"is_accepted":false,"score":3,"body":"<p>Low answer</p>"},
+                  {"is_accepted":true,"score":40,"body":"<p>Use <code>async let</code>:</p><pre><code>async let x = f()</code></pre>"}
+                ]}
+                """)
+            }
+            if url.contains("/questions/38937") {
+                return (200, ["Content-Type": "application/json"], """
+                {"items":[{"title":"How do I &quot;await&quot; two things?","score":10,"tags":["swift"],"body":"<p>Question body</p>","link":"https://stackoverflow.com/questions/38937/x"}]}
+                """)
+            }
+            if req.url?.host == "stackoverflow.com" {
+                return (403, ["Content-Type": "text/html"], "<title>Just a moment...</title>")
+            }
+            return (404, [:], "")
+        }
+        let page = try await service.browse(urlString: "https://stackoverflow.com/questions/38937/x")
+        XCTAssertEqual(page.via, "Stack Exchange API")
+        XCTAssertEqual(page.title, "How do I \"await\" two things?")
+        let accepted = try XCTUnwrap(page.excerpt.range(of: "## Answer 1 (accepted, score 40"))
+        let low = try XCTUnwrap(page.excerpt.range(of: "Low answer"))
+        XCTAssertLessThan(accepted.lowerBound, low.lowerBound)
+        XCTAssertTrue(page.excerpt.contains("```\nasync let x = f()\n```"), page.excerpt)
+        XCTAssertFalse(WebMockProtocol.recordedRequests.contains { $0.url?.host == "stackoverflow.com" })
+    }
+
+    func testBrowseUsesRendererForBotWallsAndReportsFindMiss() async throws {
+        final class StubRenderer: WebPageRendering {
+            func render(url: URL, timeout: TimeInterval) async throws -> RenderedWebPage {
+                RenderedWebPage(html: "<html><body><main><h1>Rendered</h1><p>Real content after the challenge, long enough to count as readable text for the extractor heuristics here.</p></main></body></html>", finalURL: url, statusCode: 200)
+            }
+            func searchDuckDuckGo(query: String, maxResults: Int, timeout: TimeInterval) async throws -> [WebSearchResult] { [] }
+        }
+        let session = makeMockSession()
+        defer { session.invalidateAndCancel() }
+        let service = WebSearchService(session: session, renderer: StubRenderer())
+        WebMockProtocol.handler = { _ in
+            (403, ["Content-Type": "text/html"], "<html><head><title>Just a moment...</title></head><body>cf-challenge</body></html>")
+        }
+        let page = try await service.browse(urlString: "https://protected.example.com/article", find: "nonexistent phrase")
+        XCTAssertEqual(page.via, "headless browser")
+        XCTAssertTrue(page.excerpt.contains("# Rendered"))
+        XCTAssertEqual(page.findMatched, false)
     }
 
     func testBrowseExtractsReadableContentLinksPaginationFindAndCaches() async throws {
