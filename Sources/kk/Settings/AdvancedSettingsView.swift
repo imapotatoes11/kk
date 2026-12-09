@@ -33,7 +33,16 @@ struct AdvancedSettingsView: View {
             } header: {
                 Text("Custom inference parameters")
             } footer: {
-                Text("Enter a JSON object, for example {\"temperature\": 0.7, \"max_tokens\": 4096}. Supports numbers, strings, booleans, arrays, and nested objects. Sent to your endpoint with every question and repair request. Custom reasoning_effort overrides Inference, including automatic disabling. kk manages model, messages, streaming, and response format. Empty {} uses provider defaults.")
+                Text("Enter a JSON object, for example {\"temperature\": 0.7, \"max_tokens\": 4096}. Supports numbers, strings, booleans, arrays, and nested objects. Sent to your endpoint with every question and repair request. Custom reasoning_effort overrides Inference, including automatic disabling. kk manages model, messages, streaming, response format, and tools. Empty {} uses provider defaults.")
+            }
+
+            Section {
+                Toggle("Web search and source browsing", isOn: $preferences.webSearchEnabled)
+                Toggle("Python analysis interpreter", isOn: $preferences.pythonInterpreterEnabled)
+            } header: {
+                Text("Tools")
+            } footer: {
+                Text("Web search queries public search engines directly from your Mac without an API key and lets the model read public web pages across multiple turns. The Python interpreter runs locally in an offline, sandboxed in-memory runtime (with math, statistics, collections, random, time, datetime, json, re, and more) with no file or network access.")
             }
 
             Section {

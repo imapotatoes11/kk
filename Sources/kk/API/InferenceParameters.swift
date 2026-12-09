@@ -2,7 +2,7 @@ import Foundation
 
 enum InferenceParameters {
     static let efforts = ["none", "minimal", "low", "medium", "high", "xhigh"]
-    static let reserved: Set<String> = ["model", "messages", "stream", "response_format"]
+    static let reserved: Set<String> = ["model", "messages", "stream", "response_format", "tools", "tool_choice"]
 
     static func parse(_ text: String) throws -> [String: Any] {
         let source = text.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -175,6 +175,10 @@ final class Preferences: ObservableObject {
     @Published var renderDiagrams: Bool { didSet { defaults.set(renderDiagrams, forKey: "renderDiagrams") } }
     @Published var repairDiagrams: Bool { didSet { defaults.set(repairDiagrams, forKey: "repairDiagrams") } }
     @Published var repairMath: Bool { didSet { defaults.set(repairMath, forKey: "repairMath") } }
+    /// Allows the model to query public web search and browse sources without an API key.
+    @Published var webSearchEnabled: Bool { didSet { defaults.set(webSearchEnabled, forKey: "webSearchEnabled") } }
+    /// Allows the model to run Python 3 code in kk's sandboxed in-memory interpreter.
+    @Published var pythonInterpreterEnabled: Bool { didSet { defaults.set(pythonInterpreterEnabled, forKey: "pythonInterpreterEnabled") } }
     /// Experimental: answers can include interactive ```kk-ui widgets, run in an offline sandbox.
     @Published var generativeUIEnabled: Bool { didSet { defaults.set(generativeUIEnabled, forKey: "generativeUIEnabled") } }
     /// Experimental: the model can mark places on the user's screen with ```kk-annotate blocks.
@@ -229,6 +233,8 @@ final class Preferences: ObservableObject {
         renderDiagrams = defaults.object(forKey: "renderDiagrams") as? Bool ?? true
         repairDiagrams = defaults.object(forKey: "repairDiagrams") as? Bool ?? true
         repairMath = defaults.object(forKey: "repairMath") as? Bool ?? true
+        webSearchEnabled = defaults.object(forKey: "webSearchEnabled") as? Bool ?? true
+        pythonInterpreterEnabled = defaults.object(forKey: "pythonInterpreterEnabled") as? Bool ?? true
         focusOnAnswerComplete = defaults.object(forKey: "focusOnAnswerComplete") as? Bool ?? true
         generativeUIEnabled = defaults.bool(forKey: "generativeUIEnabled")
         screenAnnotationsEnabled = defaults.bool(forKey: "screenAnnotationsEnabled")
@@ -333,6 +339,8 @@ final class Preferences: ObservableObject {
         renderDiagrams = true
         repairDiagrams = true
         repairMath = true
+        webSearchEnabled = true
+        pythonInterpreterEnabled = true
         focusOnAnswerComplete = true
         unlimitedCustomInstructions = false
         generativeUIEnabled = false

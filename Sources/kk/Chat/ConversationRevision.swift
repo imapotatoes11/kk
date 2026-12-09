@@ -8,6 +8,8 @@ struct MessageVersion: Equatable, Sendable {
     var reasoningStartedAt: Date?
     var reasoningEndedAt: Date?
     var isInferred: Bool
+    var toolActivities: [ToolActivity] = []
+    var toolTurns: [ToolTurnRecord] = []
 }
 
 struct ConversationRevisionRequest: Sendable {

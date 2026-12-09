@@ -67,6 +67,9 @@ final class ChatController: ObservableObject {
     private let captureService: ScreenCaptureService
     private let captureSnapshot: @Sendable (CGDirectDisplayID?) async throws -> ScreenSnapshot
     private let apiClient: OpenAICompatibleClient
+    let toolExecutor: ToolExecutor
+    /// Maximum tool-calling rounds within a single assistant turn before forcing a final synthesis.
+    static let maxToolRounds = 8
     private var currentCaptureTask: Task<Void, Never>?
     private var currentGenerationTask: Task<Void, Never>?
     private var activeGenerationID = UUID()
@@ -103,6 +106,7 @@ final class ChatController: ObservableObject {
         keychain: APIKeyStoring,
         captureService: ScreenCaptureService,
         apiClient: OpenAICompatibleClient,
+        toolExecutor: ToolExecutor = ToolExecutor(),
         initialScreenContext: ScreenContextState = .disabled,
         capture: (@Sendable (CGDirectDisplayID?) async throws -> ScreenSnapshot)? = nil
     ) {
@@ -111,6 +115,7 @@ final class ChatController: ObservableObject {
         self.captureService = captureService
         self.captureSnapshot = capture ?? { displayID in try await captureService.captureSnapshot(displayID: displayID) }
         self.apiClient = apiClient
+        self.toolExecutor = toolExecutor
         self.screenContextState = initialScreenContext
         markStyleSubscription = Publishers.CombineLatest3(preferences.$screenMarkColor, preferences.$screenMarkTextScale, preferences.$screenMarkLineWidth)
             .map { ScreenMarkStyle(color: $0, textScale: CGFloat($1), lineWidth: CGFloat($2)) }
@@ -161,6 +166,8 @@ final class ChatController: ObservableObject {
         generationState = .idle
         isPreviewPresented = false
         annotatedPreviewData = nil
+        let session = toolExecutor.pythonSession
+        Task { await session.reset() }
     }
 
     func dismiss() {
@@ -348,7 +355,9 @@ final class ChatController: ObservableObject {
             appendingAttachments: attachments,
             systemPrompt: systemPrompt(screens: markScreens)
         )
-        let request = ChatCompletionRequest(model: configuration.model, messages: requestMessages, stream: true)
+        let webEnabled = preferences.webSearchEnabled
+        let pythonEnabled = preferences.pythonInterpreterEnabled
+        let activeTools = ToolExecutor.toolDefinitions(webSearch: webEnabled, pythonInterpreter: pythonEnabled)
 
         currentGenerationTask?.cancel()
         let generationID = UUID()
@@ -363,7 +372,7 @@ final class ChatController: ObservableObject {
         messages.append(assistant)
         generationState = .streaming
 
-        currentGenerationTask = Task { [weak self, apiClient] in
+        currentGenerationTask = Task { [weak self, apiClient, toolExecutor] in
             defer {
                 if self?.activeGenerationID == generationID {
                     self?.finishThinking()
@@ -371,23 +380,98 @@ final class ChatController: ObservableObject {
                 }
             }
             do {
-                for try await delta in apiClient.streamCompletion(request: request, configuration: configuration) {
+                var workingMessages = requestMessages
+                for round in 0...Self.maxToolRounds {
                     try Task.checkCancellation()
-                    guard let self else { return }
-                    guard self.activeGenerationID == generationID else { return }
-                    if let index = self.messages.firstIndex(where: { $0.id == assistantID }) {
-                        switch delta {
-                        case .content(let text):
-                            if self.messages[index].reasoningStartedAt != nil && self.messages[index].reasoningEndedAt == nil {
-                                self.messages[index].reasoningEndedAt = .now
+                    let roundTools = (round < Self.maxToolRounds && !activeTools.isEmpty) ? activeTools : nil
+                    let roundRequest = ChatCompletionRequest(
+                        model: configuration.model,
+                        messages: workingMessages,
+                        stream: true,
+                        tools: roundTools
+                    )
+                    var turnContent = ""
+                    var accumulator = ToolCallAccumulator()
+
+                    for try await delta in apiClient.streamCompletion(request: roundRequest, configuration: configuration) {
+                        try Task.checkCancellation()
+                        guard let self, self.activeGenerationID == generationID else { return }
+                        if let index = self.messages.firstIndex(where: { $0.id == assistantID }) {
+                            switch delta {
+                            case .content(let text):
+                                if self.messages[index].reasoningStartedAt != nil && self.messages[index].reasoningEndedAt == nil {
+                                    self.messages[index].reasoningEndedAt = .now
+                                }
+                                if round > 0 && turnContent.isEmpty && !self.messages[index].content.isEmpty && !self.messages[index].content.hasSuffix("\n") {
+                                    self.messages[index].content.append("\n\n")
+                                }
+                                turnContent.append(text)
+                                self.messages[index].content.append(text)
+                            case .reasoning(let text):
+                                if self.messages[index].reasoningStartedAt == nil { self.messages[index].reasoningStartedAt = .now }
+                                self.messages[index].reasoning.append(text)
+                            case .toolCallDelta(let tcDelta):
+                                accumulator.append(tcDelta)
                             }
-                            self.messages[index].content.append(text)
-                        case .reasoning(let text):
-                            if self.messages[index].reasoningStartedAt == nil { self.messages[index].reasoningStartedAt = .now }
-                            self.messages[index].reasoning.append(text)
                         }
                     }
+
+                    guard let self, self.activeGenerationID == generationID else { return }
+                    let calls = accumulator.build()
+                    guard !calls.isEmpty else { break }
+
+                    // Register running tool activities in the UI before executing.
+                    let initialActivities = calls.map(Self.uniqueInitialActivity(for:))
+                    let activityBase = self.messages.first(where: { $0.id == assistantID })?.toolActivities.count ?? 0
+                    if let index = self.messages.firstIndex(where: { $0.id == assistantID }) {
+                        self.messages[index].toolActivities.append(contentsOf: initialActivities)
+                    }
+
+                    // Execute all tool calls in this round concurrently (preserving original order).
+                    let outcomes = await self.executeToolCalls(
+                        calls,
+                        executor: toolExecutor,
+                        webEnabled: webEnabled,
+                        pythonEnabled: pythonEnabled,
+                        onUpdate: { [weak self] index, activity in
+                            guard let self, self.activeGenerationID == generationID,
+                                  let msgIdx = self.messages.firstIndex(where: { $0.id == assistantID }) else { return }
+                            let actIdx = activityBase + index
+                            guard self.messages[msgIdx].toolActivities.indices.contains(actIdx) else { return }
+                            var updated = activity
+                            updated.id = self.messages[msgIdx].toolActivities[actIdx].id
+                            self.messages[msgIdx].toolActivities[actIdx] = updated
+                        }
+                    )
+
+                    try Task.checkCancellation()
+                    guard self.activeGenerationID == generationID else { return }
+
+                    let assistantMsgContent: MessageContent? = turnContent.isEmpty ? nil : .text(turnContent)
+                    workingMessages.append(APIMessage(role: "assistant", content: assistantMsgContent, toolCalls: calls))
+                    var recordResults: [ToolTurnRecord.ToolResult] = []
+                    for outcome in outcomes {
+                        workingMessages.append(APIMessage(
+                            role: "tool",
+                            content: .text(outcome.contentForModel),
+                            toolCallID: outcome.toolCallID,
+                            name: outcome.toolName
+                        ))
+                        recordResults.append(ToolTurnRecord.ToolResult(
+                            toolCallID: outcome.toolCallID,
+                            toolName: outcome.toolName,
+                            content: outcome.contentForModel
+                        ))
+                    }
+                    if let index = self.messages.firstIndex(where: { $0.id == assistantID }) {
+                        self.messages[index].toolTurns.append(ToolTurnRecord(
+                            assistantContent: turnContent.isEmpty ? nil : turnContent,
+                            toolCalls: calls,
+                            results: recordResults
+                        ))
+                    }
                 }
+
                 guard let self else { return }
                 guard self.activeGenerationID == generationID else { return }
                 if let index = self.messages.firstIndex(where: { $0.id == assistantID }) { self.messages[index].isComplete = true }
@@ -441,6 +525,12 @@ final class ChatController: ObservableObject {
         guard isStreaming else { return }
         let stoppedID = messages.last(where: { $0.role == .assistant })?.id
         defer { if let stoppedID { checkAnswer(stoppedID) } }
+        // Tool updates are ignored once the generation ID rotates, so settle spinners now.
+        if let stoppedID, let index = messages.firstIndex(where: { $0.id == stoppedID }) {
+            for actIdx in messages[index].toolActivities.indices where messages[index].toolActivities[actIdx].status.isRunning {
+                messages[index].toolActivities[actIdx].status = .failed("Stopped")
+            }
+        }
         if let stoppedID { registerStoppedScreenAnnotations(stoppedID) }
         finishThinking()
         activeGenerationID = UUID()
@@ -592,21 +682,77 @@ final class ChatController: ObservableObject {
                         var answer = ChatMessage(id: original[answerIndex].id, role: .assistant, content: "")
                         answer.isComplete = false
                         answer.generationStartedAt = .now
-                        let request = ChatCompletionRequest(model: configuration.model, messages: ChatRequestBuilder.messages(for: Array(revised[...userIndex]), firstImage: nil, systemPrompt: self.systemPrompt(screens: self.preferences.screenAnnotationsEnabled && revised[userIndex].screenData != nil ? 1 + revised[userIndex].additionalScreenData.count : 0)), stream: true)
-                        for try await delta in apiClient.streamCompletion(request: request, configuration: configuration) {
+                        let webEnabled = self.preferences.webSearchEnabled
+                        let pythonEnabled = self.preferences.pythonInterpreterEnabled
+                        let activeTools = ToolExecutor.toolDefinitions(webSearch: webEnabled, pythonInterpreter: pythonEnabled)
+                        var workingMessages = ChatRequestBuilder.messages(
+                            for: Array(revised[...userIndex]),
+                            firstImage: nil,
+                            systemPrompt: self.systemPrompt(screens: self.preferences.screenAnnotationsEnabled && revised[userIndex].screenData != nil ? 1 + revised[userIndex].additionalScreenData.count : 0)
+                        )
+                        for round in 0...Self.maxToolRounds {
                             try Task.checkCancellation()
-                            guard self.revisionID == id else { return }
-                            switch delta {
-                            case .content(let text):
-                                if answer.reasoningStartedAt != nil && answer.reasoningEndedAt == nil { answer.reasoningEndedAt = .now }
-                                answer.content += text
-                            case .reasoning(let text):
-                                if answer.reasoningStartedAt == nil { answer.reasoningStartedAt = .now }
-                                answer.reasoning += text
+                            let roundTools = (round < Self.maxToolRounds && !activeTools.isEmpty) ? activeTools : nil
+                            let request = ChatCompletionRequest(model: configuration.model, messages: workingMessages, stream: true, tools: roundTools)
+                            var turnContent = ""
+                            var accumulator = ToolCallAccumulator()
+                            for try await delta in apiClient.streamCompletion(request: request, configuration: configuration) {
+                                try Task.checkCancellation()
+                                guard self.revisionID == id else { return }
+                                switch delta {
+                                case .content(let text):
+                                    if answer.reasoningStartedAt != nil && answer.reasoningEndedAt == nil { answer.reasoningEndedAt = .now }
+                                    if round > 0 && turnContent.isEmpty && !answer.content.isEmpty && !answer.content.hasSuffix("\n") {
+                                        answer.content += "\n\n"
+                                    }
+                                    turnContent += text
+                                    answer.content += text
+                                case .reasoning(let text):
+                                    if answer.reasoningStartedAt == nil { answer.reasoningStartedAt = .now }
+                                    answer.reasoning += text
+                                case .toolCallDelta(let tcDelta):
+                                    accumulator.append(tcDelta)
+                                }
+                                var preview = revised
+                                preview[answerIndex] = answer
+                                self.revisionPreview = preview
                             }
+                            let calls = accumulator.build()
+                            guard !calls.isEmpty else { break }
+                            let initialActivities = calls.map(Self.uniqueInitialActivity(for:))
+                            let activityBase = answer.toolActivities.count
+                            answer.toolActivities.append(contentsOf: initialActivities)
                             var preview = revised
                             preview[answerIndex] = answer
                             self.revisionPreview = preview
+
+                            let outcomes = await self.executeToolCalls(
+                                calls,
+                                executor: self.toolExecutor,
+                                webEnabled: webEnabled,
+                                pythonEnabled: pythonEnabled,
+                                onUpdate: { index, activity in
+                                    // A cancelled revision must not resurrect its preview.
+                                    guard self.revisionID == id else { return }
+                                    let actIdx = activityBase + index
+                                    guard answer.toolActivities.indices.contains(actIdx) else { return }
+                                    var updated = activity
+                                    updated.id = answer.toolActivities[actIdx].id
+                                    answer.toolActivities[actIdx] = updated
+                                    var p = revised
+                                    p[answerIndex] = answer
+                                    self.revisionPreview = p
+                                }
+                            )
+                            try Task.checkCancellation()
+                            guard self.revisionID == id else { return }
+                            workingMessages.append(APIMessage(role: "assistant", content: turnContent.isEmpty ? nil : .text(turnContent), toolCalls: calls))
+                            var recordResults: [ToolTurnRecord.ToolResult] = []
+                            for outcome in outcomes {
+                                workingMessages.append(APIMessage(role: "tool", content: .text(outcome.contentForModel), toolCallID: outcome.toolCallID, name: outcome.toolName))
+                                recordResults.append(ToolTurnRecord.ToolResult(toolCallID: outcome.toolCallID, toolName: outcome.toolName, content: outcome.contentForModel))
+                            }
+                            answer.toolTurns.append(ToolTurnRecord(assistantContent: turnContent.isEmpty ? nil : turnContent, toolCalls: calls, results: recordResults))
                         }
                         answer.isComplete = true
                         if answer.reasoningStartedAt != nil && answer.reasoningEndedAt == nil { answer.reasoningEndedAt = .now }
@@ -636,9 +782,44 @@ final class ChatController: ObservableObject {
         }
     }
 
+    private static func uniqueInitialActivity(for call: APIToolCall) -> ToolActivity {
+        var activity = ToolExecutor.initialActivity(for: call)
+        activity.id = "\(call.id)#\(UUID().uuidString)"
+        return activity
+    }
+
+    private func executeToolCalls(
+        _ calls: [APIToolCall],
+        executor: ToolExecutor,
+        webEnabled: Bool,
+        pythonEnabled: Bool,
+        onUpdate: @MainActor (Int, ToolActivity) -> Void
+    ) async -> [ToolExecutor.ExecutionOutcome] {
+        var results = Array<ToolExecutor.ExecutionOutcome?>(repeating: nil, count: calls.count)
+        await withTaskGroup(of: (Int, ToolExecutor.ExecutionOutcome).self) { group in
+            for (index, call) in calls.enumerated() {
+                group.addTask {
+                    let outcome = await executor.execute(call, webSearchEnabled: webEnabled, pythonEnabled: pythonEnabled)
+                    return (index, outcome)
+                }
+            }
+            for await (index, outcome) in group {
+                results[index] = outcome
+                onUpdate(index, outcome.activity)
+            }
+        }
+        return results.compactMap { $0 }
+    }
+
     private func systemPrompt(screens: Int) -> String {
-        KKCopy.systemPrompt(diagrams: preferences.renderDiagrams, generativeUI: preferences.generativeUIEnabled,
-                            screenAnnotations: screens, customInstructions: preferences.customInstructions)
+        KKCopy.systemPrompt(
+            diagrams: preferences.renderDiagrams,
+            generativeUI: preferences.generativeUIEnabled,
+            screenAnnotations: screens,
+            customInstructions: preferences.customInstructions,
+            webSearch: preferences.webSearchEnabled,
+            pythonInterpreter: preferences.pythonInterpreterEnabled
+        )
     }
 
     // MARK: - Screen marks

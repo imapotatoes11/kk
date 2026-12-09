@@ -1,5 +1,16 @@
 import Foundation
 
+struct ToolTurnRecord: Equatable, Sendable {
+    struct ToolResult: Equatable, Sendable {
+        let toolCallID: String
+        let toolName: String
+        let content: String
+    }
+    let assistantContent: String?
+    let toolCalls: [APIToolCall]
+    let results: [ToolResult]
+}
+
 struct ChatMessage: Identifiable, Equatable, Sendable {
     let id: UUID
     let role: Role
@@ -17,10 +28,13 @@ struct ChatMessage: Identifiable, Equatable, Sendable {
     var generationStartedAt: Date?
     var reasoningStartedAt: Date?
     var reasoningEndedAt: Date?
+    var toolActivities: [ToolActivity] = []
+    var toolTurns: [ToolTurnRecord] = []
 
     var version: MessageVersion {
         MessageVersion(content: content, reasoning: reasoning, generationStartedAt: generationStartedAt,
-            reasoningStartedAt: reasoningStartedAt, reasoningEndedAt: reasoningEndedAt, isInferred: isInferred)
+            reasoningStartedAt: reasoningStartedAt, reasoningEndedAt: reasoningEndedAt, isInferred: isInferred,
+            toolActivities: toolActivities, toolTurns: toolTurns)
     }
 
     func displayingVersion(_ index: Int?) -> ChatMessage {
@@ -43,6 +57,8 @@ struct ChatMessage: Identifiable, Equatable, Sendable {
         reasoningStartedAt = version.reasoningStartedAt
         reasoningEndedAt = version.reasoningEndedAt
         isInferred = version.isInferred
+        toolActivities = version.toolActivities
+        toolTurns = version.toolTurns
     }
 
     func thinkingDuration(at now: Date = .now) -> TimeInterval {

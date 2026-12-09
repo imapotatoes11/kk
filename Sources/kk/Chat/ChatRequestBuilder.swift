@@ -19,6 +19,26 @@ enum ChatRequestBuilder {
                 if !screens.isEmpty { image = nil }
                 result.append(userMessage(text: message.content, screens: screens, attachments: message.attachments))
             } else {
+                for turn in message.toolTurns {
+                    let assistantText = turn.assistantContent.flatMap { $0.isEmpty ? nil : MessageContent.text($0) }
+                    result.append(APIMessage(role: "assistant", content: assistantText, toolCalls: turn.toolCalls))
+                    for toolResult in turn.results {
+                        var clipped = toolResult.content
+                        if clipped.count > 2_500 {
+                            clipped = String(clipped.prefix(2_500)) + "\n… (truncated in history)"
+                            // Keep the untrusted-content block closed if the cut landed inside it.
+                            if clipped.contains(ToolExecutor.untrustedOpenTag), !clipped.contains(ToolExecutor.untrustedCloseTag) {
+                                clipped += "\n" + ToolExecutor.untrustedCloseTag
+                            }
+                        }
+                        result.append(APIMessage(
+                            role: "tool",
+                            content: .text(clipped),
+                            toolCallID: toolResult.toolCallID,
+                            name: toolResult.toolName
+                        ))
+                    }
+                }
                 result.append(APIMessage(role: message.role.rawValue, content: .text(message.content)))
             }
         }

@@ -5,9 +5,10 @@ struct ChatCompletionRequest: Encodable, Sendable {
     let messages: [APIMessage]
     let stream: Bool
     var responseFormat: ResponseFormat? = nil
+    var tools: [APIToolDefinition]? = nil
 
     private enum CodingKeys: String, CodingKey {
-        case model, messages, stream
+        case model, messages, stream, tools
         case responseFormat = "response_format"
     }
 
@@ -17,9 +18,164 @@ struct ChatCompletionRequest: Encodable, Sendable {
     }
 }
 
+struct APIToolDefinition: Encodable, Equatable, Sendable {
+    let type: String
+    let function: APIToolFunction
+
+    init(function: APIToolFunction) {
+        self.type = "function"
+        self.function = function
+    }
+}
+
+struct APIToolFunction: Encodable, Equatable, Sendable {
+    let name: String
+    let description: String
+    let parameters: JSONValue
+}
+
+enum JSONValue: Codable, Equatable, Sendable {
+    case null
+    case bool(Bool)
+    case int(Int)
+    case double(Double)
+    case string(String)
+    case array([JSONValue])
+    case object([String: JSONValue])
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if container.decodeNil() {
+            self = .null
+        } else if let value = try? container.decode(Bool.self) {
+            self = .bool(value)
+        } else if let value = try? container.decode(Int.self) {
+            self = .int(value)
+        } else if let value = try? container.decode(Double.self) {
+            self = .double(value)
+        } else if let value = try? container.decode(String.self) {
+            self = .string(value)
+        } else if let value = try? container.decode([JSONValue].self) {
+            self = .array(value)
+        } else if let value = try? container.decode([String: JSONValue].self) {
+            self = .object(value)
+        } else {
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Unsupported JSON value")
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .null:
+            try container.encodeNil()
+        case .bool(let value):
+            try container.encode(value)
+        case .int(let value):
+            try container.encode(value)
+        case .double(let value):
+            try container.encode(value)
+        case .string(let value):
+            try container.encode(value)
+        case .array(let value):
+            try container.encode(value)
+        case .object(let value):
+            try container.encode(value)
+        }
+    }
+}
+
+struct APIToolCall: Codable, Equatable, Sendable {
+    let id: String
+    let type: String
+    let function: FunctionCall
+
+    struct FunctionCall: Codable, Equatable, Sendable {
+        let name: String
+        let arguments: String
+    }
+
+    init(id: String, type: String = "function", name: String, arguments: String) {
+        self.id = id
+        self.type = type
+        self.function = FunctionCall(name: name, arguments: arguments)
+    }
+}
+
+struct APIToolCallDelta: Decodable, Equatable, Sendable {
+    let index: Int
+    let id: String?
+    let type: String?
+    let name: String?
+    let arguments: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case index, id, type, function
+    }
+
+    private struct FunctionDelta: Decodable {
+        let name: String?
+        let arguments: String?
+    }
+
+    init(index: Int, id: String? = nil, type: String? = nil, name: String? = nil, arguments: String? = nil) {
+        self.index = index
+        self.id = id
+        self.type = type
+        self.name = name
+        self.arguments = arguments
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        index = (try? container.decodeIfPresent(Int.self, forKey: .index)) ?? 0
+        id = try? container.decodeIfPresent(String.self, forKey: .id)
+        type = try? container.decodeIfPresent(String.self, forKey: .type)
+        let function = try? container.decodeIfPresent(FunctionDelta.self, forKey: .function)
+        name = function?.name
+        arguments = function?.arguments
+    }
+}
+
 struct APIMessage: Encodable, Sendable {
     let role: String
-    let content: MessageContent
+    let content: MessageContent?
+    var toolCalls: [APIToolCall]? = nil
+    var toolCallID: String? = nil
+    var name: String? = nil
+
+    private enum CodingKeys: String, CodingKey {
+        case role, content, name
+        case toolCalls = "tool_calls"
+        case toolCallID = "tool_call_id"
+    }
+
+    init(
+        role: String,
+        content: MessageContent?,
+        toolCalls: [APIToolCall]? = nil,
+        toolCallID: String? = nil,
+        name: String? = nil
+    ) {
+        self.role = role
+        self.content = content
+        self.toolCalls = toolCalls
+        self.toolCallID = toolCallID
+        self.name = name
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(role, forKey: .role)
+        if let content {
+            try container.encode(content, forKey: .content)
+        } else {
+            try container.encodeNil(forKey: .content)
+        }
+        try container.encodeIfPresent(toolCalls, forKey: .toolCalls)
+        try container.encodeIfPresent(toolCallID, forKey: .toolCallID)
+        try container.encodeIfPresent(name, forKey: .name)
+    }
 }
 
 enum MessageContent: Encodable, Sendable {
@@ -63,6 +219,12 @@ enum ContentPart: Encodable, Sendable {
 struct StreamChunk: Decodable {
     struct Choice: Decodable {
         let delta: AssistantDelta
+        let finishReason: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case delta
+            case finishReason = "finish_reason"
+        }
     }
 
     let choices: [Choice]
@@ -71,6 +233,12 @@ struct StreamChunk: Decodable {
 struct CompletionResponse: Decodable {
     struct Choice: Decodable {
         let message: AssistantDelta
+        let finishReason: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case message
+            case finishReason = "finish_reason"
+        }
     }
 
     let choices: [Choice]
@@ -79,16 +247,19 @@ struct CompletionResponse: Decodable {
 enum CompletionDelta: Equatable, Sendable {
     case content(String)
     case reasoning(String)
+    case toolCallDelta(APIToolCallDelta)
 }
 
 struct AssistantDelta: Decodable {
     let content: String?
     let reasoning: String?
+    let toolCalls: [APIToolCallDelta]?
 
     private enum CodingKeys: String, CodingKey {
         case content, reasoning
         case reasoningContent = "reasoning_content"
         case reasoningDetails = "reasoning_details"
+        case toolCalls = "tool_calls"
     }
     private struct ReasoningDetail: Decodable {
         let type: String?
@@ -99,6 +270,7 @@ struct AssistantDelta: Decodable {
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         content = try? values.decodeIfPresent(String.self, forKey: .content)
+        toolCalls = try? values.decodeIfPresent([APIToolCallDelta].self, forKey: .toolCalls)
         let direct = (try? values.decodeIfPresent(String.self, forKey: .reasoningContent))
             ?? (try? values.decodeIfPresent(String.self, forKey: .reasoning))
         let details = (try? values.decodeIfPresent([ReasoningDetail].self, forKey: .reasoningDetails)) ?? []
@@ -110,6 +282,37 @@ struct AssistantDelta: Decodable {
             }
         }.joined()
         reasoning = direct?.isEmpty == false ? direct : (text.isEmpty ? nil : text)
+    }
+}
+
+/// Accumulates streamed tool-call fragments by index into complete tool calls.
+struct ToolCallAccumulator: Sendable {
+    private struct Partial {
+        var id: String = ""
+        var type: String = "function"
+        var name: String = ""
+        var arguments: String = ""
+    }
+
+    private var partials: [Int: Partial] = [:]
+
+    mutating func append(_ delta: APIToolCallDelta) {
+        var entry = partials[delta.index] ?? Partial()
+        if let id = delta.id, !id.isEmpty { entry.id = id }
+        if let type = delta.type, !type.isEmpty { entry.type = type }
+        if let name = delta.name, !name.isEmpty { entry.name += name }
+        if let arguments = delta.arguments { entry.arguments += arguments }
+        partials[delta.index] = entry
+    }
+
+    var isEmpty: Bool { partials.isEmpty }
+
+    func build() -> [APIToolCall] {
+        partials.keys.sorted().compactMap { index in
+            guard let entry = partials[index], !entry.name.isEmpty else { return nil }
+            let callID = entry.id.isEmpty ? "call_\(index)_\(UUID().uuidString.prefix(8))" : entry.id
+            return APIToolCall(id: callID, type: entry.type, name: entry.name, arguments: entry.arguments)
+        }
     }
 }
 
