@@ -27,24 +27,143 @@ struct PythonExecutionResult: Equatable, Sendable {
 }
 
 /// Thread-safe actor wrapper holding a persistent Python session for a conversation.
+///
+/// Code runs on a dedicated thread with a large stack rather than on Swift's cooperative pool,
+/// so a long-running or deeply recursive snippet can't starve other async work. Runs are
+/// serialized; if a run ignores its deadline (e.g. stuck inside a single native call), the
+/// session abandons it, reports a timeout, and continues with a fresh interpreter.
 actor PythonSession {
     private var runtime: PythonRuntime
+    private let maxSteps: Int
+    private let timeout: TimeInterval
+    private var busy = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    /// Extra time past the interpreter's own deadline before a run is abandoned.
+    static let abandonGrace: TimeInterval = 3.0
 
     init(maxSteps: Int = 500_000, timeout: TimeInterval = 5.0) {
+        self.maxSteps = maxSteps
+        self.timeout = timeout
         self.runtime = PythonRuntime(maxSteps: maxSteps, timeout: timeout)
     }
 
     func execute(_ code: String, reset: Bool = false) async -> PythonExecutionResult {
+        await acquire()
+        defer { release() }
         if reset {
             runtime.reset()
         }
-        // Run synchronously inside the actor so persistent state is serialized and race-free,
-        // while checking Task.isCancelled inside the interpreter step loop.
-        return runtime.execute(code, isCancelled: { Task.isCancelled })
+        let job = PythonJob(runtime: runtime, code: code)
+        let outcome = await withTaskCancellationHandler {
+            await job.run(hardLimit: timeout + Self.abandonGrace)
+        } onCancel: {
+            job.cancel()
+        }
+        switch outcome {
+        case .finished(let result):
+            return result
+        case .abandoned:
+            // The old interpreter may still be unwinding on its thread; never touch it again.
+            runtime = PythonRuntime(maxSteps: maxSteps, timeout: timeout)
+            return PythonExecutionResult(
+                stdout: "",
+                result: nil,
+                error: "TimeoutError: execution did not stop within \(Int(timeout + Self.abandonGrace))s and was abandoned; the Python session was reset (earlier variables are gone).",
+                stepsExecuted: 0
+            )
+        }
     }
 
-    func reset() {
+    func reset() async {
+        await acquire()
+        defer { release() }
         runtime.reset()
+    }
+
+    private func acquire() async {
+        if !busy {
+            busy = true
+            return
+        }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    private func release() {
+        if waiters.isEmpty {
+            busy = false
+        } else {
+            waiters.removeFirst().resume()
+        }
+    }
+}
+
+/// One interpreter run on its own thread. The runtime is only ever touched by that thread
+/// while the job is live, and the owning session waits (or abandons it) before reuse.
+private final class PythonJob: @unchecked Sendable {
+    enum Outcome: Sendable {
+        case finished(PythonExecutionResult)
+        case abandoned
+    }
+
+    private let runtime: PythonRuntime
+    private let code: String
+    private let lock = NSLock()
+    private var cancelled = false
+    private var continuation: CheckedContinuation<Outcome, Never>?
+    private var completed = false
+
+    /// Deep recursion in a tree-walking interpreter needs far more stack than a pool thread's 512 KB.
+    static let stackSize = 256 * 1024 * 1024
+
+    init(runtime: PythonRuntime, code: String) {
+        self.runtime = runtime
+        self.code = code
+    }
+
+    var isCancelled: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return cancelled
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        lock.unlock()
+    }
+
+    func run(hardLimit: TimeInterval) async -> Outcome {
+        await withCheckedContinuation { (cont: CheckedContinuation<Outcome, Never>) in
+            lock.lock()
+            continuation = cont
+            lock.unlock()
+
+            let thread = Thread { [self] in
+                let result = runtime.execute(code, isCancelled: { [weak self] in self?.isCancelled ?? true })
+                finish(.finished(result))
+            }
+            thread.stackSize = Self.stackSize
+            thread.qualityOfService = .userInitiated
+            thread.name = "kk.python"
+            thread.start()
+
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + hardLimit) { [self] in
+                cancel()
+                finish(.abandoned)
+            }
+        }
+    }
+
+    private func finish(_ outcome: Outcome) {
+        lock.lock()
+        guard !completed, let cont = continuation else {
+            lock.unlock()
+            return
+        }
+        completed = true
+        continuation = nil
+        lock.unlock()
+        cont.resume(returning: outcome)
     }
 }
 
@@ -55,6 +174,8 @@ final class PythonRuntime {
     let timeout: TimeInterval
     let maxOutputChars: Int
     let maxCollectionSize: Int
+    /// Upper bound for any single str/bytes value the sandbox will build.
+    static let maxStringBytes = 10_000_000
 
     var globals: PyScope
     var builtins: [String: PyValue] = [:]
@@ -155,15 +276,24 @@ final class PythonRuntime {
         if steps > maxSteps {
             throw PyRuntimeError.exception("RuntimeError", "Execution step limit (\(maxSteps)) exceeded.")
         }
-        if (steps & 1023) == 0 {
-            if cancelCheck() {
-                throw PyRuntimeError.exception("KeyboardInterrupt", "Execution cancelled.")
-            }
-            if Date() > deadline {
-                throw PyRuntimeError.exception("TimeoutError", "Execution exceeded \(Int(timeout))s time limit.")
-            }
+        if (steps & 255) == 0 {
+            try checkInterrupts()
         }
     }
+
+    /// Raises if the run was cancelled or passed its deadline. Native functions that block
+    /// (e.g. `time.sleep`) call this directly instead of waiting for the next step check.
+    func checkInterrupts() throws {
+        if cancelCheck() {
+            throw PyRuntimeError.exception("KeyboardInterrupt", "Execution cancelled.")
+        }
+        if Date() > deadline {
+            throw PyRuntimeError.exception("TimeoutError", "Execution exceeded \(Int(timeout))s time limit.")
+        }
+    }
+
+    /// Seconds left before this run's deadline (never negative).
+    var remainingTime: TimeInterval { max(0, deadline.timeIntervalSinceNow) }
 
     // MARK: - Statement execution
 
@@ -379,18 +509,27 @@ final class PythonRuntime {
             } catch {
                 bodyError = error
             }
+            // return/break/continue unwind through `with` as signals; __exit__ sees them as a
+            // normal exit (None, None, None) and can't suppress them, matching CPython.
+            var raisedException: PyRuntimeError? = nil
+            if let err = bodyError as? PyRuntimeError {
+                switch err {
+                case .returnSignal, .breakSignal, .continueSignal: break
+                default: raisedException = err
+                }
+            }
             var suppressed = false
             for mgr in managers.reversed() {
                 if let exitFn = try? getAttribute(mgr, name: "__exit__") {
                     let exitArgs: [PyValue]
-                    if let err = bodyError as? PyRuntimeError {
+                    if let err = raisedException {
                         let ev = err.exceptionValue
                         exitArgs = [.string(ev.typeName), .exception(ev), .none]
                     } else {
                         exitArgs = [.none, .none, .none]
                     }
                     let res = try callValue(exitFn, args: exitArgs, kwargs: [:])
-                    if bodyError != nil, try truthy(res) {
+                    if raisedException != nil, try truthy(res) {
                         suppressed = true
                     }
                 }
@@ -1219,7 +1358,7 @@ final class PythonRuntime {
             let replacement = try collectIterable(value)
             let (lo, hi, step) = slice.indices(length: l.items.count)
             if step == 1 {
-                l.items.replaceSubrange(lo..<hi, with: replacement)
+                l.items.replaceSubrange(lo..<max(lo, hi), with: replacement)
             } else {
                 var indices: [Int] = []
                 var cur = lo
@@ -1335,7 +1474,11 @@ final class PythonRuntime {
             switch op {
             case "+": return .int(a + b)
             case "-": return .int(a - b)
-            case "*": return .int(a * b)
+            case "*":
+                guard a.bitLength + b.bitLength <= PyBigInt.maxBitLength else {
+                    throw PyRuntimeError.exception("OverflowError", "integer result too large for the sandbox")
+                }
+                return .int(a * b)
             case "/":
                 if b.isZero { throw PyRuntimeError.exception("ZeroDivisionError", "division by zero") }
                 return .float(a.doubleValue / b.doubleValue)
@@ -1397,39 +1540,42 @@ final class PythonRuntime {
         // String, bytes, list, tuple, set, dict operators
         switch (op, lhs, rhs) {
         case ("+", .string(let a), .string(let b)):
+            guard a.utf8.count + b.utf8.count <= Self.maxStringBytes else { throw PyRuntimeError.exception("MemoryError", "string too large") }
             return .string(a + b)
         case ("*", .string(let s), _ ) where rhs.asInt != nil:
             let n = max(0, rhs.asInt!)
-            guard s.count * n <= 1_000_000 else { throw PyRuntimeError.exception("MemoryError", "repeated string too large") }
+            guard n == 0 || s.count <= 1_000_000 / n else { throw PyRuntimeError.exception("MemoryError", "repeated string too large") }
             return .string(String(repeating: s, count: n))
         case ("*", _, .string(let s)) where lhs.asInt != nil:
             let n = max(0, lhs.asInt!)
-            guard s.count * n <= 1_000_000 else { throw PyRuntimeError.exception("MemoryError", "repeated string too large") }
+            guard n == 0 || s.count <= 1_000_000 / n else { throw PyRuntimeError.exception("MemoryError", "repeated string too large") }
             return .string(String(repeating: s, count: n))
         case ("%", .string(let fmt), _):
             return .string(try formatPercent(fmt, arg: rhs))
         case ("+", .bytes(let a), .bytes(let b)):
+            guard a.count + b.count <= Self.maxStringBytes else { throw PyRuntimeError.exception("MemoryError", "bytes too large") }
             return .bytes(a + b)
         case ("+", .list(let a), .list(let b)):
             guard a.items.count + b.items.count <= maxCollectionSize else { throw PyRuntimeError.exception("MemoryError", "list too large") }
             return .list(PyList(a.items + b.items))
         case ("*", .list(let a), _) where rhs.asInt != nil:
             let n = max(0, rhs.asInt!)
-            guard a.items.count * n <= maxCollectionSize else { throw PyRuntimeError.exception("MemoryError", "list too large") }
+            guard n == 0 || a.items.count <= maxCollectionSize / n else { throw PyRuntimeError.exception("MemoryError", "list too large") }
             return .list(PyList((0..<n).flatMap { _ in a.items }))
         case ("*", _, .list(let a)) where lhs.asInt != nil:
             let n = max(0, lhs.asInt!)
-            guard a.items.count * n <= maxCollectionSize else { throw PyRuntimeError.exception("MemoryError", "list too large") }
+            guard n == 0 || a.items.count <= maxCollectionSize / n else { throw PyRuntimeError.exception("MemoryError", "list too large") }
             return .list(PyList((0..<n).flatMap { _ in a.items }))
         case ("+", .tuple(let a), .tuple(let b)):
+            guard a.count + b.count <= maxCollectionSize else { throw PyRuntimeError.exception("MemoryError", "tuple too large") }
             return .tuple(a + b)
         case ("*", .tuple(let a), _) where rhs.asInt != nil:
             let n = max(0, rhs.asInt!)
-            guard a.count * n <= maxCollectionSize else { throw PyRuntimeError.exception("MemoryError", "tuple too large") }
+            guard n == 0 || a.count <= maxCollectionSize / n else { throw PyRuntimeError.exception("MemoryError", "tuple too large") }
             return .tuple((0..<n).flatMap { _ in a })
         case ("*", _, .tuple(let a)) where lhs.asInt != nil:
             let n = max(0, lhs.asInt!)
-            guard a.count * n <= maxCollectionSize else { throw PyRuntimeError.exception("MemoryError", "tuple too large") }
+            guard n == 0 || a.count <= maxCollectionSize / n else { throw PyRuntimeError.exception("MemoryError", "tuple too large") }
             return .tuple((0..<n).flatMap { _ in a })
         case ("|", .dict(let a), .dict(let b)):
             let merged = a.copy()
@@ -1541,7 +1687,21 @@ final class PythonRuntime {
         }
     }
 
+    /// Depth of nested container comparisons; bounds recursion through deeply nested or
+    /// self-referencing structures (CPython raises RecursionError in the same cases).
+    private var containerRecursion = 0
+
+    private func enterContainerRecursion() throws {
+        containerRecursion += 1
+        if containerRecursion > 1_000 {
+            containerRecursion -= 1
+            throw PyRuntimeError.exception("RecursionError", "maximum recursion depth exceeded in comparison")
+        }
+    }
+
     func valuesEqual(_ a: PyValue, _ b: PyValue) throws -> Bool {
+        try enterContainerRecursion()
+        defer { containerRecursion -= 1 }
         if case .instance(let inst) = a, let eq = inst.pyClass.lookupAttribute("__eq__") {
             return try truthy(callBound(eq, receiver: a, args: [b], kwargs: [:]))
         }
@@ -1554,6 +1714,7 @@ final class PythonRuntime {
         case (.string(let x), .string(let y)): return x == y
         case (.bytes(let x), .bytes(let y)): return x == y
         case (.list(let x), .list(let y)):
+            if x === y { return true }
             guard x.items.count == y.items.count else { return false }
             for (xi, yi) in zip(x.items, y.items) where !(try valuesEqual(xi, yi)) { return false }
             return true
@@ -1562,6 +1723,7 @@ final class PythonRuntime {
             for (xi, yi) in zip(x, y) where !(try valuesEqual(xi, yi)) { return false }
             return true
         case (.dict(let x), .dict(let y)):
+            if x === y { return true }
             guard x.count == y.count else { return false }
             for entry in x.allEntries {
                 guard let other = try y.get(entry.key), try valuesEqual(entry.value, other) else { return false }
@@ -1584,6 +1746,8 @@ final class PythonRuntime {
     }
 
     func compareOrder(_ a: PyValue, _ b: PyValue) throws -> Int {
+        try enterContainerRecursion()
+        defer { containerRecursion -= 1 }
         if case .instance(let inst) = a {
             if let lt = inst.pyClass.lookupAttribute("__lt__"),
                let eq = inst.pyClass.lookupAttribute("__eq__") {
@@ -1746,9 +1910,13 @@ final class PythonRuntime {
         case .set(let s): return PyIterator(array: s.elements)
         case .range(let r):
             var cur = r.start
+            var done = false
             return PyIterator { _ in
-                if r.step > 0 ? cur < r.stop : cur > r.stop {
-                    let v = cur; cur += r.step; return .int(PyBigInt(v))
+                if !done, r.step > 0 ? cur < r.stop : cur > r.stop {
+                    let v = cur
+                    let (next, overflow) = cur.addingReportingOverflow(r.step)
+                    if overflow { done = true } else { cur = next }
+                    return .int(PyBigInt(v))
                 }
                 return nil
             }

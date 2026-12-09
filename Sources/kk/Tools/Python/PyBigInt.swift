@@ -55,6 +55,8 @@ struct PyBigInt: Hashable, Comparable, Sendable, CustomStringConvertible, Expres
 
     init?(_ text: String, radix: Int = 10) {
         guard (2...36).contains(radix) else { return nil }
+        // Like CPython's int max_str_digits guard: quadratic parsing of huge literals would stall.
+        guard text.utf8.count <= 25_000 else { return nil }
         var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !s.isEmpty else { return nil }
         var negative = false

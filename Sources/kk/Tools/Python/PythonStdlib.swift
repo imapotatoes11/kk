@@ -86,16 +86,16 @@ enum PythonStdlib {
             return .instance(inst)
         }
         structTimeCls.attributes["__getitem__"] = .nativeFunction(PyNativeFunction(name: "struct_time.__getitem__") { rt, args, _ in
-            guard case .instance(let i) = args[0], let (_, tuple) = i.nativeData as? (Date, [PyValue]) else { throw PyRuntimeError.exception("IndexError", "out of range") }
-            return tuple[try rt.normalizeIndex(args[1], count: tuple.count)]
+            guard case .instance(let i) = (try args.arg(0)), let (_, tuple) = i.nativeData as? (Date, [PyValue]) else { throw PyRuntimeError.exception("IndexError", "out of range") }
+            return tuple[try rt.normalizeIndex((try args.arg(1)), count: tuple.count)]
         })
         structTimeCls.attributes["__iter__"] = .nativeFunction(PyNativeFunction(name: "struct_time.__iter__") { _, args, _ in
-            guard case .instance(let i) = args[0], let (_, tuple) = i.nativeData as? (Date, [PyValue]) else { return .iterator(PyIterator(array: [])) }
+            guard case .instance(let i) = (try args.arg(0)), let (_, tuple) = i.nativeData as? (Date, [PyValue]) else { return .iterator(PyIterator(array: [])) }
             return .iterator(PyIterator(array: tuple))
         })
         structTimeCls.attributes["__len__"] = .nativeFunction(PyNativeFunction(name: "struct_time.__len__") { _, _, _ in .int(PyBigInt(9)) })
         structTimeCls.attributes["__repr__"] = .nativeFunction(PyNativeFunction(name: "struct_time.__repr__") { _, args, _ in
-            guard case .instance(let i) = args[0] else { return .string("struct_time()") }
+            guard case .instance(let i) = (try args.arg(0)) else { return .string("struct_time()") }
             let fields = ["tm_year", "tm_mon", "tm_mday", "tm_hour", "tm_min", "tm_sec", "tm_wday", "tm_yday", "tm_isdst"]
             let body = fields.map { "\($0)=\(i.attributes[$0]?.repr() ?? "0")" }.joined(separator: ", ")
             return .string("time.struct_time(\(body))")
@@ -119,7 +119,7 @@ enum PythonStdlib {
         fn("strftime") { _, args, _ in
             guard let fmt = args.first?.str() else { throw PyRuntimeError.exception("TypeError", "strftime requires format string") }
             let date: Date
-            if args.count > 1, case .instance(let i) = args[1], let (d, _) = i.nativeData as? (Date, [PyValue]) {
+            if args.count > 1, case .instance(let i) = (try args.arg(1)), let (d, _) = i.nativeData as? (Date, [PyValue]) {
                 date = d
             } else {
                 date = Date()
@@ -130,13 +130,20 @@ enum PythonStdlib {
             let ts = args.first?.asDouble ?? Date().timeIntervalSince1970
             return .string(strftimeFormat("%a %b %e %H:%M:%S %Y", date: Date(timeIntervalSince1970: ts), timeZone: .current))
         }
-        fn("sleep") { _, args, _ in
+        fn("sleep") { rt, args, _ in
             guard let secs = args.first?.asDouble, secs >= 0 else {
                 throw PyRuntimeError.exception("ValueError", "sleep length must be non-negative")
             }
-            // Cap sleep inside the sandbox so the LLM cannot stall execution.
-            let capped = min(secs, 1.0)
-            if capped > 0 { Thread.sleep(forTimeInterval: capped) }
+            // Sleep in short slices bounded by the run's deadline so the timeout and Stop
+            // still apply; each call is also capped at one second.
+            var remaining = min(secs, 1.0)
+            while remaining > 0 {
+                try rt.checkInterrupts()
+                let slice = min(remaining, 0.05, max(rt.remainingTime, 0.001))
+                Thread.sleep(forTimeInterval: slice)
+                remaining -= slice
+            }
+            try rt.checkInterrupts()
             return .none
         }
 
@@ -144,7 +151,8 @@ enum PythonStdlib {
     }
 
     private static func strftimeFormat(_ format: String, date: Date, timeZone: TimeZone) -> String {
-        var t = time_t(date.timeIntervalSince1970)
+        let seconds = date.timeIntervalSince1970
+        var t = time_t(seconds.isFinite ? max(-1e15, min(1e15, seconds)) : 0)
         var tmVal = tm()
         if timeZone.secondsFromGMT() == 0 {
             gmtime_r(&t, &tmVal)
@@ -167,7 +175,10 @@ enum PythonStdlib {
         let dateCls = PyClass(name: "date")
         let tzCls = PyClass(name: "timezone")
 
-        func makeTimedelta(_ totalSeconds: Double) -> PyValue {
+        func makeTimedelta(_ totalSeconds: Double) throws -> PyValue {
+            guard totalSeconds.isFinite, abs(totalSeconds) < 86_400 * 1_000_000_000 else {
+                throw PyRuntimeError.exception("OverflowError", "timedelta out of range")
+            }
             let days = Int(Foundation.floor(totalSeconds / 86400.0))
             let rem = totalSeconds - Double(days) * 86400.0
             let secs = Int(Foundation.floor(rem))
@@ -180,42 +191,42 @@ enum PythonStdlib {
         }
 
         tdCls.nativeInit = { _, args, kwargs in
-            let days = (args.count > 0 ? args[0] : kwargs["days"])?.asDouble ?? 0
-            let secs = (args.count > 1 ? args[1] : kwargs["seconds"])?.asDouble ?? 0
-            let micros = (args.count > 2 ? args[2] : kwargs["microseconds"])?.asDouble ?? 0
-            let millis = (args.count > 3 ? args[3] : kwargs["milliseconds"])?.asDouble ?? 0
-            let mins = (args.count > 4 ? args[4] : kwargs["minutes"])?.asDouble ?? 0
-            let hrs = (args.count > 5 ? args[5] : kwargs["hours"])?.asDouble ?? 0
-            let weeks = (args.count > 6 ? args[6] : kwargs["weeks"])?.asDouble ?? 0
+            let days = (args.count > 0 ? (try args.arg(0)) : kwargs["days"])?.asDouble ?? 0
+            let secs = (args.count > 1 ? (try args.arg(1)) : kwargs["seconds"])?.asDouble ?? 0
+            let micros = (args.count > 2 ? (try args.arg(2)) : kwargs["microseconds"])?.asDouble ?? 0
+            let millis = (args.count > 3 ? (try args.arg(3)) : kwargs["milliseconds"])?.asDouble ?? 0
+            let mins = (args.count > 4 ? (try args.arg(4)) : kwargs["minutes"])?.asDouble ?? 0
+            let hrs = (args.count > 5 ? (try args.arg(5)) : kwargs["hours"])?.asDouble ?? 0
+            let weeks = (args.count > 6 ? (try args.arg(6)) : kwargs["weeks"])?.asDouble ?? 0
             let total = (weeks * 7 + days) * 86400 + hrs * 3600 + mins * 60 + secs + millis / 1000.0 + micros / 1_000_000.0
-            return makeTimedelta(total)
+            return try makeTimedelta(total)
         }
         tdCls.attributes["total_seconds"] = .nativeFunction(PyNativeFunction(name: "timedelta.total_seconds") { _, args, _ in
-            guard case .instance(let i) = args[0], let s = i.nativeData as? Double else { return .float(0) }
+            guard case .instance(let i) = (try args.arg(0)), let s = i.nativeData as? Double else { return .float(0) }
             return .float(s)
         })
         tdCls.attributes["__add__"] = .nativeFunction(PyNativeFunction(name: "timedelta.__add__") { _, args, _ in
-            guard case .instance(let a) = args[0], let sa = a.nativeData as? Double,
-                  case .instance(let b) = args[1], let sb = b.nativeData as? Double else { return .string("__NotImplemented__") }
-            return makeTimedelta(sa + sb)
+            guard case .instance(let a) = (try args.arg(0)), let sa = a.nativeData as? Double,
+                  case .instance(let b) = (try args.arg(1)), let sb = b.nativeData as? Double else { return .string("__NotImplemented__") }
+            return try makeTimedelta(sa + sb)
         })
         tdCls.attributes["__sub__"] = .nativeFunction(PyNativeFunction(name: "timedelta.__sub__") { _, args, _ in
-            guard case .instance(let a) = args[0], let sa = a.nativeData as? Double,
-                  case .instance(let b) = args[1], let sb = b.nativeData as? Double else { return .string("__NotImplemented__") }
-            return makeTimedelta(sa - sb)
+            guard case .instance(let a) = (try args.arg(0)), let sa = a.nativeData as? Double,
+                  case .instance(let b) = (try args.arg(1)), let sb = b.nativeData as? Double else { return .string("__NotImplemented__") }
+            return try makeTimedelta(sa - sb)
         })
         tdCls.attributes["__eq__"] = .nativeFunction(PyNativeFunction(name: "timedelta.__eq__") { _, args, _ in
-            guard case .instance(let a) = args[0], let sa = a.nativeData as? Double,
-                  case .instance(let b) = args[1], let sb = b.nativeData as? Double else { return .bool(false) }
+            guard case .instance(let a) = (try args.arg(0)), let sa = a.nativeData as? Double,
+                  case .instance(let b) = (try args.arg(1)), let sb = b.nativeData as? Double else { return .bool(false) }
             return .bool(sa == sb)
         })
         tdCls.attributes["__lt__"] = .nativeFunction(PyNativeFunction(name: "timedelta.__lt__") { _, args, _ in
-            guard case .instance(let a) = args[0], let sa = a.nativeData as? Double,
-                  case .instance(let b) = args[1], let sb = b.nativeData as? Double else { throw PyRuntimeError.exception("TypeError", "unorderable") }
+            guard case .instance(let a) = (try args.arg(0)), let sa = a.nativeData as? Double,
+                  case .instance(let b) = (try args.arg(1)), let sb = b.nativeData as? Double else { throw PyRuntimeError.exception("TypeError", "unorderable") }
             return .bool(sa < sb)
         })
         tdCls.attributes["__repr__"] = .nativeFunction(PyNativeFunction(name: "timedelta.__repr__") { _, args, _ in
-            guard case .instance(let i) = args[0] else { return .string("timedelta()") }
+            guard case .instance(let i) = (try args.arg(0)) else { return .string("timedelta()") }
             return .string("datetime.timedelta(days=\(i.attributes["days"]?.str() ?? "0"), seconds=\(i.attributes["seconds"]?.str() ?? "0"))")
         })
 
@@ -242,57 +253,57 @@ enum PythonStdlib {
 
         func installDateMethods(on cls: PyClass, dateOnly: Bool) {
             cls.attributes["weekday"] = .nativeFunction(PyNativeFunction(name: "weekday") { _, args, _ in
-                guard case .instance(let i) = args[0], let (d, tz) = i.nativeData as? (Date, TimeZone) else { return .int(.zero) }
+                guard case .instance(let i) = (try args.arg(0)), let (d, tz) = i.nativeData as? (Date, TimeZone) else { return .int(.zero) }
                 var cal = Calendar(identifier: .gregorian); cal.timeZone = tz
                 let wd = cal.component(.weekday, from: d)
                 return .int(PyBigInt((wd + 5) % 7))
             })
             cls.attributes["isoweekday"] = .nativeFunction(PyNativeFunction(name: "isoweekday") { _, args, _ in
-                guard case .instance(let i) = args[0], let (d, tz) = i.nativeData as? (Date, TimeZone) else { return .int(.one) }
+                guard case .instance(let i) = (try args.arg(0)), let (d, tz) = i.nativeData as? (Date, TimeZone) else { return .int(.one) }
                 var cal = Calendar(identifier: .gregorian); cal.timeZone = tz
                 let wd = cal.component(.weekday, from: d)
                 return .int(PyBigInt(((wd + 5) % 7) + 1))
             })
             cls.attributes["strftime"] = .nativeFunction(PyNativeFunction(name: "strftime") { _, args, _ in
-                guard case .instance(let i) = args[0], let (d, tz) = i.nativeData as? (Date, TimeZone) else { return .string("") }
-                return .string(strftimeFormat(args[1].str(), date: d, timeZone: tz))
+                guard case .instance(let i) = (try args.arg(0)), let (d, tz) = i.nativeData as? (Date, TimeZone) else { return .string("") }
+                return .string(strftimeFormat((try args.arg(1)).str(), date: d, timeZone: tz))
             })
             cls.attributes["isoformat"] = .nativeFunction(PyNativeFunction(name: "isoformat") { _, args, _ in
-                guard case .instance(let i) = args[0], let (d, tz) = i.nativeData as? (Date, TimeZone) else { return .string("") }
+                guard case .instance(let i) = (try args.arg(0)), let (d, tz) = i.nativeData as? (Date, TimeZone) else { return .string("") }
                 let fmt = dateOnly ? "%Y-%m-%d" : "%Y-%m-%dT%H:%M:%S"
                 return .string(strftimeFormat(fmt, date: d, timeZone: tz))
             })
             cls.attributes["timestamp"] = .nativeFunction(PyNativeFunction(name: "timestamp") { _, args, _ in
-                guard case .instance(let i) = args[0], let (d, _) = i.nativeData as? (Date, TimeZone) else { return .float(0) }
+                guard case .instance(let i) = (try args.arg(0)), let (d, _) = i.nativeData as? (Date, TimeZone) else { return .float(0) }
                 return .float(d.timeIntervalSince1970)
             })
             cls.attributes["__add__"] = .nativeFunction(PyNativeFunction(name: "__add__") { _, args, _ in
-                guard case .instance(let a) = args[0], let (d, tz) = a.nativeData as? (Date, TimeZone),
-                      case .instance(let b) = args[1], let delta = b.nativeData as? Double else { return .string("__NotImplemented__") }
+                guard case .instance(let a) = (try args.arg(0)), let (d, tz) = a.nativeData as? (Date, TimeZone),
+                      case .instance(let b) = (try args.arg(1)), let delta = b.nativeData as? Double else { return .string("__NotImplemented__") }
                 return makeDateTime(d.addingTimeInterval(delta), isDateOnly: dateOnly, tz: tz)
             })
             cls.attributes["__sub__"] = .nativeFunction(PyNativeFunction(name: "__sub__") { _, args, _ in
-                guard case .instance(let a) = args[0], let (d1, tz) = a.nativeData as? (Date, TimeZone) else { return .string("__NotImplemented__") }
-                if case .instance(let b) = args[1], let (d2, _) = b.nativeData as? (Date, TimeZone) {
-                    return makeTimedelta(d1.timeIntervalSince(d2))
+                guard case .instance(let a) = (try args.arg(0)), let (d1, tz) = a.nativeData as? (Date, TimeZone) else { return .string("__NotImplemented__") }
+                if case .instance(let b) = (try args.arg(1)), let (d2, _) = b.nativeData as? (Date, TimeZone) {
+                    return try makeTimedelta(d1.timeIntervalSince(d2))
                 }
-                if case .instance(let b) = args[1], let delta = b.nativeData as? Double {
+                if case .instance(let b) = (try args.arg(1)), let delta = b.nativeData as? Double {
                     return makeDateTime(d1.addingTimeInterval(-delta), isDateOnly: dateOnly, tz: tz)
                 }
                 return .string("__NotImplemented__")
             })
             cls.attributes["__eq__"] = .nativeFunction(PyNativeFunction(name: "__eq__") { _, args, _ in
-                guard case .instance(let a) = args[0], let (d1, _) = a.nativeData as? (Date, TimeZone),
-                      case .instance(let b) = args[1], let (d2, _) = b.nativeData as? (Date, TimeZone) else { return .bool(false) }
+                guard case .instance(let a) = (try args.arg(0)), let (d1, _) = a.nativeData as? (Date, TimeZone),
+                      case .instance(let b) = (try args.arg(1)), let (d2, _) = b.nativeData as? (Date, TimeZone) else { return .bool(false) }
                 return .bool(abs(d1.timeIntervalSince(d2)) < 1e-6)
             })
             cls.attributes["__lt__"] = .nativeFunction(PyNativeFunction(name: "__lt__") { _, args, _ in
-                guard case .instance(let a) = args[0], let (d1, _) = a.nativeData as? (Date, TimeZone),
-                      case .instance(let b) = args[1], let (d2, _) = b.nativeData as? (Date, TimeZone) else { throw PyRuntimeError.exception("TypeError", "unorderable") }
+                guard case .instance(let a) = (try args.arg(0)), let (d1, _) = a.nativeData as? (Date, TimeZone),
+                      case .instance(let b) = (try args.arg(1)), let (d2, _) = b.nativeData as? (Date, TimeZone) else { throw PyRuntimeError.exception("TypeError", "unorderable") }
                 return .bool(d1 < d2)
             })
             cls.attributes["__str__"] = .nativeFunction(PyNativeFunction(name: "__str__") { _, args, _ in
-                guard case .instance(let i) = args[0], let (d, tz) = i.nativeData as? (Date, TimeZone) else { return .string("") }
+                guard case .instance(let i) = (try args.arg(0)), let (d, tz) = i.nativeData as? (Date, TimeZone) else { return .string("") }
                 return .string(strftimeFormat(dateOnly ? "%Y-%m-%d" : "%Y-%m-%d %H:%M:%S", date: d, timeZone: tz))
             })
             cls.attributes["__repr__"] = cls.attributes["__str__"]
@@ -302,7 +313,7 @@ enum PythonStdlib {
         installDateMethods(on: dtCls, dateOnly: false)
 
         dateCls.nativeInit = { _, args, _ in
-            guard args.count == 3, let y = args[0].asInt, let m = args[1].asInt, let d = args[2].asInt else {
+            guard args.count == 3, let y = (try args.arg(0)).asInt, let m = (try args.arg(1)).asInt, let d = (try args.arg(2)).asInt else {
                 throw PyRuntimeError.exception("TypeError", "date(year, month, day) required")
             }
             var cal = Calendar(identifier: .gregorian); cal.timeZone = .current
@@ -328,12 +339,12 @@ enum PythonStdlib {
         })
 
         dtCls.nativeInit = { _, args, _ in
-            guard args.count >= 3, let y = args[0].asInt, let m = args[1].asInt, let d = args[2].asInt else {
+            guard args.count >= 3, let y = (try args.arg(0)).asInt, let m = (try args.arg(1)).asInt, let d = (try args.arg(2)).asInt else {
                 throw PyRuntimeError.exception("TypeError", "datetime(year, month, day, ...) required")
             }
-            let hr = args.count > 3 ? (args[3].asInt ?? 0) : 0
-            let min = args.count > 4 ? (args[4].asInt ?? 0) : 0
-            let sec = args.count > 5 ? (args[5].asInt ?? 0) : 0
+            let hr = args.count > 3 ? ((try args.arg(3)).asInt ?? 0) : 0
+            let min = args.count > 4 ? ((try args.arg(4)).asInt ?? 0) : 0
+            let sec = args.count > 5 ? ((try args.arg(5)).asInt ?? 0) : 0
             var cal = Calendar(identifier: .gregorian); cal.timeZone = .current
             guard let date = cal.date(from: DateComponents(year: y, month: m, day: d, hour: hr, minute: min, second: sec)) else {
                 throw PyRuntimeError.exception("ValueError", "invalid datetime")
@@ -369,7 +380,7 @@ enum PythonStdlib {
             throw PyRuntimeError.exception("ValueError", "Invalid isoformat string: '\(s)'")
         })
         dtCls.attributes["strptime"] = .nativeFunction(PyNativeFunction(name: "datetime.strptime") { _, args, _ in
-            guard args.count == 2, case .string(let text) = args[0], case .string(let fmt) = args[1] else {
+            guard args.count == 2, case .string(let text) = (try args.arg(0)), case .string(let fmt) = (try args.arg(1)) else {
                 throw PyRuntimeError.exception("TypeError", "strptime(date_string, format) required")
             }
             var tmVal = tm()
@@ -399,7 +410,10 @@ enum PythonStdlib {
     private static func buildJSONModule(runtime: PythonRuntime) -> PyModule {
         let decodeErr = PyClass(name: "JSONDecodeError", bases: [runtime.exceptionClasses["ValueError"]!])
 
-        func toJSONObject(_ val: PyValue) throws -> Any {
+        func toJSONObject(_ val: PyValue, depth: Int = 0) throws -> Any {
+            guard depth < 500 else {
+                throw PyRuntimeError.exception("ValueError", "Circular reference detected (or nesting too deep)")
+            }
             switch val {
             case .none: return NSNull()
             case .bool(let b): return b
@@ -408,11 +422,11 @@ enum PythonStdlib {
                 guard f.isFinite else { throw PyRuntimeError.exception("ValueError", "Out of range float values are not JSON compliant") }
                 return NSNumber(value: f)
             case .string(let s): return s
-            case .list(let l): return try l.items.map(toJSONObject)
-            case .tuple(let t): return try t.map(toJSONObject)
+            case .list(let l): return try l.items.map { try toJSONObject($0, depth: depth + 1) }
+            case .tuple(let t): return try t.map { try toJSONObject($0, depth: depth + 1) }
             case .dict(let d):
                 var obj: [String: Any] = [:]
-                for e in d.allEntries { obj[e.key.str()] = try toJSONObject(e.value) }
+                for e in d.allEntries { obj[e.key.str()] = try toJSONObject(e.value, depth: depth + 1) }
                 return obj
             default:
                 throw PyRuntimeError.exception("TypeError", "Object of type \(val.typeName) is not JSON serializable")
@@ -492,7 +506,7 @@ enum PythonStdlib {
         }
 
         matchCls.attributes["group"] = .nativeFunction(PyNativeFunction(name: "Match.group") { _, args, _ in
-            guard case .instance(let i) = args[0], let data = i.nativeData as? MatchData else { return .none }
+            guard case .instance(let i) = (try args.arg(0)), let data = i.nativeData as? MatchData else { return .none }
             func getGroup(_ idx: Int) throws -> PyValue {
                 guard idx >= 0 && idx < data.result.numberOfRanges else { throw PyRuntimeError.exception("IndexError", "no such group") }
                 let r = data.result.range(at: idx)
@@ -500,12 +514,12 @@ enum PythonStdlib {
                 return .string(data.text.substring(with: r))
             }
             if args.count == 1 { return try getGroup(0) }
-            if args.count == 2 { return try getGroup(args[1].asInt ?? 0) }
+            if args.count == 2 { return try getGroup((try args.arg(1)).asInt ?? 0) }
             return .tuple(try args.dropFirst().map { try getGroup($0.asInt ?? 0) })
         })
         matchCls.attributes["groups"] = .nativeFunction(PyNativeFunction(name: "Match.groups") { _, args, _ in
-            guard case .instance(let i) = args[0], let data = i.nativeData as? MatchData else { return .tuple([]) }
-            let def = args.count > 1 ? args[1] : .none
+            guard case .instance(let i) = (try args.arg(0)), let data = i.nativeData as? MatchData else { return .tuple([]) }
+            let def = args.count > 1 ? (try args.arg(1)) : .none
             var out: [PyValue] = []
             for g in 1..<data.result.numberOfRanges {
                 let r = data.result.range(at: g)
@@ -514,20 +528,23 @@ enum PythonStdlib {
             return .tuple(out)
         })
         matchCls.attributes["start"] = .nativeFunction(PyNativeFunction(name: "Match.start") { _, args, _ in
-            guard case .instance(let i) = args[0], let data = i.nativeData as? MatchData else { return .int(.zero) }
-            let g = args.count > 1 ? (args[1].asInt ?? 0) : 0
+            guard case .instance(let i) = (try args.arg(0)), let data = i.nativeData as? MatchData else { return .int(.zero) }
+            let g = args.count > 1 ? ((try args.arg(1)).asInt ?? 0) : 0
+            guard g >= 0 && g < data.result.numberOfRanges else { throw PyRuntimeError.exception("IndexError", "no such group") }
             let r = data.result.range(at: g)
             return .int(PyBigInt(r.location == NSNotFound ? -1 : r.location))
         })
         matchCls.attributes["end"] = .nativeFunction(PyNativeFunction(name: "Match.end") { _, args, _ in
-            guard case .instance(let i) = args[0], let data = i.nativeData as? MatchData else { return .int(.zero) }
-            let g = args.count > 1 ? (args[1].asInt ?? 0) : 0
+            guard case .instance(let i) = (try args.arg(0)), let data = i.nativeData as? MatchData else { return .int(.zero) }
+            let g = args.count > 1 ? ((try args.arg(1)).asInt ?? 0) : 0
+            guard g >= 0 && g < data.result.numberOfRanges else { throw PyRuntimeError.exception("IndexError", "no such group") }
             let r = data.result.range(at: g)
             return .int(PyBigInt(r.location == NSNotFound ? -1 : r.location + r.length))
         })
         matchCls.attributes["span"] = .nativeFunction(PyNativeFunction(name: "Match.span") { _, args, _ in
-            guard case .instance(let i) = args[0], let data = i.nativeData as? MatchData else { return .tuple([.int(.zero), .int(.zero)]) }
-            let g = args.count > 1 ? (args[1].asInt ?? 0) : 0
+            guard case .instance(let i) = (try args.arg(0)), let data = i.nativeData as? MatchData else { return .tuple([.int(.zero), .int(.zero)]) }
+            let g = args.count > 1 ? ((try args.arg(1)).asInt ?? 0) : 0
+            guard g >= 0 && g < data.result.numberOfRanges else { throw PyRuntimeError.exception("IndexError", "no such group") }
             let r = data.result.range(at: g)
             if r.location == NSNotFound { return .tuple([.int(PyBigInt(-1)), .int(PyBigInt(-1))]) }
             return .tuple([.int(PyBigInt(r.location)), .int(PyBigInt(r.location + r.length))])
@@ -545,25 +562,25 @@ enum PythonStdlib {
             catch { throw PyRuntimeError.exception("ValueError", "invalid regex: \(error.localizedDescription)") }
         }
 
-        func doSearch(_ regex: NSRegularExpression, text: String) -> PyValue {
+        func doSearch(_ regex: NSRegularExpression, text: String) throws -> PyValue {
             let ns = text as NSString
-            guard let m = regex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) else { return .none }
+            guard let m = try regex.boundedMatches(in: text, range: NSRange(location: 0, length: ns.length), limit: 1).first else { return .none }
             return makeMatch(m, in: text)
         }
-        func doMatch(_ regex: NSRegularExpression, text: String) -> PyValue {
+        func doMatch(_ regex: NSRegularExpression, text: String) throws -> PyValue {
             let ns = text as NSString
-            guard let m = regex.firstMatch(in: text, options: [.anchored], range: NSRange(location: 0, length: ns.length)) else { return .none }
+            guard let m = try regex.boundedMatches(in: text, options: [.anchored], range: NSRange(location: 0, length: ns.length), limit: 1).first else { return .none }
             return makeMatch(m, in: text)
         }
-        func doFullMatch(_ regex: NSRegularExpression, text: String) -> PyValue {
+        func doFullMatch(_ regex: NSRegularExpression, text: String) throws -> PyValue {
             let ns = text as NSString
             let full = NSRange(location: 0, length: ns.length)
-            guard let m = regex.firstMatch(in: text, options: [.anchored], range: full), m.range == full else { return .none }
+            guard let m = try regex.boundedMatches(in: text, options: [.anchored], range: full, limit: 1).first, m.range == full else { return .none }
             return makeMatch(m, in: text)
         }
-        func doFindAll(_ regex: NSRegularExpression, text: String) -> PyValue {
+        func doFindAll(_ regex: NSRegularExpression, text: String) throws -> PyValue {
             let ns = text as NSString
-            let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+            let matches = try regex.boundedMatches(in: text, range: NSRange(location: 0, length: ns.length))
             var out: [PyValue] = []
             for m in matches {
                 if m.numberOfRanges == 1 {
@@ -584,7 +601,7 @@ enum PythonStdlib {
         }
         func doSub(_ rt: PythonRuntime, _ regex: NSRegularExpression, repl: PyValue, text: String, count: Int) throws -> (String, Int) {
             let ns = text as NSString
-            let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+            let matches = try regex.boundedMatches(in: text, range: NSRange(location: 0, length: ns.length))
             let limit = count > 0 ? min(count, matches.count) : matches.count
             var out = ""
             var lastLoc = 0
@@ -604,9 +621,9 @@ enum PythonStdlib {
             out += ns.substring(from: lastLoc)
             return (out, limit)
         }
-        func doSplit(_ regex: NSRegularExpression, text: String, maxsplit: Int) -> PyValue {
+        func doSplit(_ regex: NSRegularExpression, text: String, maxsplit: Int) throws -> PyValue {
             let ns = text as NSString
-            let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+            let matches = try regex.boundedMatches(in: text, range: NSRange(location: 0, length: ns.length))
             var out: [PyValue] = []
             var lastLoc = 0
             var splits = 0
@@ -621,30 +638,30 @@ enum PythonStdlib {
         }
 
         patternCls.attributes["search"] = .nativeFunction(PyNativeFunction(name: "Pattern.search") { _, args, _ in
-            guard case .instance(let i) = args[0], let r = i.nativeData as? NSRegularExpression else { return .none }
-            return doSearch(r, text: args[1].str())
+            guard case .instance(let i) = (try args.arg(0)), let r = i.nativeData as? NSRegularExpression else { return .none }
+            return try doSearch(r, text: (try args.arg(1)).str())
         })
         patternCls.attributes["match"] = .nativeFunction(PyNativeFunction(name: "Pattern.match") { _, args, _ in
-            guard case .instance(let i) = args[0], let r = i.nativeData as? NSRegularExpression else { return .none }
-            return doMatch(r, text: args[1].str())
+            guard case .instance(let i) = (try args.arg(0)), let r = i.nativeData as? NSRegularExpression else { return .none }
+            return try doMatch(r, text: (try args.arg(1)).str())
         })
         patternCls.attributes["fullmatch"] = .nativeFunction(PyNativeFunction(name: "Pattern.fullmatch") { _, args, _ in
-            guard case .instance(let i) = args[0], let r = i.nativeData as? NSRegularExpression else { return .none }
-            return doFullMatch(r, text: args[1].str())
+            guard case .instance(let i) = (try args.arg(0)), let r = i.nativeData as? NSRegularExpression else { return .none }
+            return try doFullMatch(r, text: (try args.arg(1)).str())
         })
         patternCls.attributes["findall"] = .nativeFunction(PyNativeFunction(name: "Pattern.findall") { _, args, _ in
-            guard case .instance(let i) = args[0], let r = i.nativeData as? NSRegularExpression else { return .list(PyList()) }
-            return doFindAll(r, text: args[1].str())
+            guard case .instance(let i) = (try args.arg(0)), let r = i.nativeData as? NSRegularExpression else { return .list(PyList()) }
+            return try doFindAll(r, text: (try args.arg(1)).str())
         })
         patternCls.attributes["sub"] = .nativeFunction(PyNativeFunction(name: "Pattern.sub") { rt, args, kwargs in
-            guard case .instance(let i) = args[0], let r = i.nativeData as? NSRegularExpression else { return .string("") }
-            let count = (args.count > 3 ? args[3] : kwargs["count"])?.asInt ?? 0
-            return .string(try doSub(rt, r, repl: args[1], text: args[2].str(), count: count).0)
+            guard case .instance(let i) = (try args.arg(0)), let r = i.nativeData as? NSRegularExpression else { return .string("") }
+            let count = (args.count > 3 ? (try args.arg(3)) : kwargs["count"])?.asInt ?? 0
+            return .string(try doSub(rt, r, repl: (try args.arg(1)), text: (try args.arg(2)).str(), count: count).0)
         })
         patternCls.attributes["split"] = .nativeFunction(PyNativeFunction(name: "Pattern.split") { _, args, kwargs in
-            guard case .instance(let i) = args[0], let r = i.nativeData as? NSRegularExpression else { return .list(PyList()) }
-            let maxs = (args.count > 2 ? args[2] : kwargs["maxsplit"])?.asInt ?? 0
-            return doSplit(r, text: args[1].str(), maxsplit: maxs)
+            guard case .instance(let i) = (try args.arg(0)), let r = i.nativeData as? NSRegularExpression else { return .list(PyList()) }
+            let maxs = (args.count > 2 ? (try args.arg(2)) : kwargs["maxsplit"])?.asInt ?? 0
+            return try doSplit(r, text: (try args.arg(1)).str(), maxsplit: maxs)
         })
 
         var attrs: [String: PyValue] = [
@@ -654,55 +671,55 @@ enum PythonStdlib {
             "VERBOSE": .int(PyBigInt(64)), "X": .int(PyBigInt(64))
         ]
         attrs["compile"] = .nativeFunction(PyNativeFunction(name: "re.compile") { _, args, kwargs in
-            let flags = (args.count > 1 ? args[1] : kwargs["flags"])?.asInt ?? 0
-            let regex = try compileRegex(args[0], flags: flags)
+            let flags = (args.count > 1 ? (try args.arg(1)) : kwargs["flags"])?.asInt ?? 0
+            let regex = try compileRegex((try args.arg(0)), flags: flags)
             let inst = PyInstance(pyClass: patternCls, nativeData: regex)
             inst.attributes["pattern"] = .string(regex.pattern)
             return .instance(inst)
         })
         attrs["search"] = .nativeFunction(PyNativeFunction(name: "re.search") { _, args, kwargs in
-            let flags = (args.count > 2 ? args[2] : kwargs["flags"])?.asInt ?? 0
-            return doSearch(try compileRegex(args[0], flags: flags), text: args[1].str())
+            let flags = (args.count > 2 ? (try args.arg(2)) : kwargs["flags"])?.asInt ?? 0
+            return try doSearch(try compileRegex((try args.arg(0)), flags: flags), text: (try args.arg(1)).str())
         })
         attrs["match"] = .nativeFunction(PyNativeFunction(name: "re.match") { _, args, kwargs in
-            let flags = (args.count > 2 ? args[2] : kwargs["flags"])?.asInt ?? 0
-            return doMatch(try compileRegex(args[0], flags: flags), text: args[1].str())
+            let flags = (args.count > 2 ? (try args.arg(2)) : kwargs["flags"])?.asInt ?? 0
+            return try doMatch(try compileRegex((try args.arg(0)), flags: flags), text: (try args.arg(1)).str())
         })
         attrs["fullmatch"] = .nativeFunction(PyNativeFunction(name: "re.fullmatch") { _, args, kwargs in
-            let flags = (args.count > 2 ? args[2] : kwargs["flags"])?.asInt ?? 0
-            return doFullMatch(try compileRegex(args[0], flags: flags), text: args[1].str())
+            let flags = (args.count > 2 ? (try args.arg(2)) : kwargs["flags"])?.asInt ?? 0
+            return try doFullMatch(try compileRegex((try args.arg(0)), flags: flags), text: (try args.arg(1)).str())
         })
         attrs["findall"] = .nativeFunction(PyNativeFunction(name: "re.findall") { _, args, kwargs in
-            let flags = (args.count > 2 ? args[2] : kwargs["flags"])?.asInt ?? 0
-            return doFindAll(try compileRegex(args[0], flags: flags), text: args[1].str())
+            let flags = (args.count > 2 ? (try args.arg(2)) : kwargs["flags"])?.asInt ?? 0
+            return try doFindAll(try compileRegex((try args.arg(0)), flags: flags), text: (try args.arg(1)).str())
         })
         attrs["finditer"] = .nativeFunction(PyNativeFunction(name: "re.finditer") { _, args, kwargs in
-            let flags = (args.count > 2 ? args[2] : kwargs["flags"])?.asInt ?? 0
-            let regex = try compileRegex(args[0], flags: flags)
-            let text = args[1].str()
-            let matches = regex.matches(in: text, range: NSRange(location: 0, length: (text as NSString).length))
+            let flags = (args.count > 2 ? (try args.arg(2)) : kwargs["flags"])?.asInt ?? 0
+            let regex = try compileRegex((try args.arg(0)), flags: flags)
+            let text = (try args.arg(1)).str()
+            let matches = try regex.boundedMatches(in: text, range: NSRange(location: 0, length: (text as NSString).length))
             return .iterator(PyIterator(array: matches.map { makeMatch($0, in: text) }))
         })
         attrs["sub"] = .nativeFunction(PyNativeFunction(name: "re.sub") { rt, args, kwargs in
-            let count = (args.count > 3 ? args[3] : kwargs["count"])?.asInt ?? 0
-            let flags = (args.count > 4 ? args[4] : kwargs["flags"])?.asInt ?? 0
-            let regex = try compileRegex(args[0], flags: flags)
-            return .string(try doSub(rt, regex, repl: args[1], text: args[2].str(), count: count).0)
+            let count = (args.count > 3 ? (try args.arg(3)) : kwargs["count"])?.asInt ?? 0
+            let flags = (args.count > 4 ? (try args.arg(4)) : kwargs["flags"])?.asInt ?? 0
+            let regex = try compileRegex((try args.arg(0)), flags: flags)
+            return .string(try doSub(rt, regex, repl: (try args.arg(1)), text: (try args.arg(2)).str(), count: count).0)
         })
         attrs["subn"] = .nativeFunction(PyNativeFunction(name: "re.subn") { rt, args, kwargs in
-            let count = (args.count > 3 ? args[3] : kwargs["count"])?.asInt ?? 0
-            let flags = (args.count > 4 ? args[4] : kwargs["flags"])?.asInt ?? 0
-            let regex = try compileRegex(args[0], flags: flags)
-            let (out, n) = try doSub(rt, regex, repl: args[1], text: args[2].str(), count: count)
+            let count = (args.count > 3 ? (try args.arg(3)) : kwargs["count"])?.asInt ?? 0
+            let flags = (args.count > 4 ? (try args.arg(4)) : kwargs["flags"])?.asInt ?? 0
+            let regex = try compileRegex((try args.arg(0)), flags: flags)
+            let (out, n) = try doSub(rt, regex, repl: (try args.arg(1)), text: (try args.arg(2)).str(), count: count)
             return .tuple([.string(out), .int(PyBigInt(n))])
         })
         attrs["split"] = .nativeFunction(PyNativeFunction(name: "re.split") { _, args, kwargs in
-            let maxs = (args.count > 2 ? args[2] : kwargs["maxsplit"])?.asInt ?? 0
-            let flags = (args.count > 3 ? args[3] : kwargs["flags"])?.asInt ?? 0
-            return doSplit(try compileRegex(args[0], flags: flags), text: args[1].str(), maxsplit: maxs)
+            let maxs = (args.count > 2 ? (try args.arg(2)) : kwargs["maxsplit"])?.asInt ?? 0
+            let flags = (args.count > 3 ? (try args.arg(3)) : kwargs["flags"])?.asInt ?? 0
+            return try doSplit(try compileRegex((try args.arg(0)), flags: flags), text: (try args.arg(1)).str(), maxsplit: maxs)
         })
         attrs["escape"] = .nativeFunction(PyNativeFunction(name: "re.escape") { _, args, _ in
-            .string(NSRegularExpression.escapedPattern(for: args[0].str()))
+            .string(NSRegularExpression.escapedPattern(for: (try args.arg(0)).str()))
         })
         return PyModule(name: "re", attributes: attrs)
     }
@@ -726,7 +743,7 @@ enum PythonStdlib {
             "whitespace": .string(ws),
             "printable": .string(digits + lower + upper + punct + ws),
             "capwords": .nativeFunction(PyNativeFunction(name: "string.capwords") { _, args, _ in
-                let s = args[0].str()
+                let s = (try args.arg(0)).str()
                 return .string(s.split(whereSeparator: \.isWhitespace).map { $0.capitalized }.joined(separator: " "))
             })
         ])
@@ -746,42 +763,42 @@ enum PythonStdlib {
             return .instance(PyInstance(pyClass: sioCls, nativeData: StringBuffer(initial)))
         }
         sioCls.attributes["write"] = .nativeFunction(PyNativeFunction(name: "StringIO.write") { _, args, _ in
-            guard case .instance(let i) = args[0], let buf = i.nativeData as? StringBuffer else { return .int(.zero) }
-            let s = args[1].str()
+            guard case .instance(let i) = (try args.arg(0)), let buf = i.nativeData as? StringBuffer else { return .int(.zero) }
+            let s = (try args.arg(1)).str()
             buf.text.append(s)
             buf.pos = buf.text.count
             return .int(PyBigInt(s.count))
         })
         sioCls.attributes["getvalue"] = .nativeFunction(PyNativeFunction(name: "StringIO.getvalue") { _, args, _ in
-            guard case .instance(let i) = args[0], let buf = i.nativeData as? StringBuffer else { return .string("") }
+            guard case .instance(let i) = (try args.arg(0)), let buf = i.nativeData as? StringBuffer else { return .string("") }
             return .string(buf.text)
         })
         sioCls.attributes["read"] = .nativeFunction(PyNativeFunction(name: "StringIO.read") { _, args, _ in
-            guard case .instance(let i) = args[0], let buf = i.nativeData as? StringBuffer else { return .string("") }
+            guard case .instance(let i) = (try args.arg(0)), let buf = i.nativeData as? StringBuffer else { return .string("") }
             let chars = Array(buf.text)
             let start = min(buf.pos, chars.count)
-            let size = args.count > 1 ? args[1].asInt : nil
+            let size = args.count > 1 ? (try args.arg(1)).asInt : nil
             let end = size.map { min(chars.count, start + max(0, $0)) } ?? chars.count
             buf.pos = end
             return .string(String(chars[start..<end]))
         })
         sioCls.attributes["readlines"] = .nativeFunction(PyNativeFunction(name: "StringIO.readlines") { _, args, _ in
-            guard case .instance(let i) = args[0], let buf = i.nativeData as? StringBuffer else { return .list(PyList()) }
+            guard case .instance(let i) = (try args.arg(0)), let buf = i.nativeData as? StringBuffer else { return .list(PyList()) }
             let lines = buf.text.components(separatedBy: "\n").map { PyValue.string($0) }
             buf.pos = buf.text.count
             return .list(PyList(lines))
         })
         sioCls.attributes["seek"] = .nativeFunction(PyNativeFunction(name: "StringIO.seek") { _, args, _ in
-            guard case .instance(let i) = args[0], let buf = i.nativeData as? StringBuffer else { return .int(.zero) }
-            buf.pos = max(0, args[1].asInt ?? 0)
+            guard case .instance(let i) = (try args.arg(0)), let buf = i.nativeData as? StringBuffer else { return .int(.zero) }
+            buf.pos = max(0, (try args.arg(1)).asInt ?? 0)
             return .int(PyBigInt(buf.pos))
         })
         sioCls.attributes["__iter__"] = .nativeFunction(PyNativeFunction(name: "StringIO.__iter__") { _, args, _ in
-            guard case .instance(let i) = args[0], let buf = i.nativeData as? StringBuffer else { return .iterator(PyIterator(array: [])) }
+            guard case .instance(let i) = (try args.arg(0)), let buf = i.nativeData as? StringBuffer else { return .iterator(PyIterator(array: [])) }
             let lines = buf.text.split(separator: "\n", omittingEmptySubsequences: false).map { PyValue.string(String($0)) }
             return .iterator(PyIterator(array: lines))
         })
-        sioCls.attributes["__enter__"] = .nativeFunction(PyNativeFunction(name: "__enter__") { _, args, _ in args[0] })
+        sioCls.attributes["__enter__"] = .nativeFunction(PyNativeFunction(name: "__enter__") { _, args, _ in (try args.arg(0)) })
         sioCls.attributes["__exit__"] = .nativeFunction(PyNativeFunction(name: "__exit__") { _, _, _ in .bool(false) })
         sioCls.attributes["close"] = .nativeFunction(PyNativeFunction(name: "close") { _, _, _ in .none })
 
@@ -821,14 +838,14 @@ enum PythonStdlib {
 
         let reader = PyNativeFunction(name: "csv.reader") { rt, args, kwargs in
             let delim = kwargs["delimiter"]?.str().first ?? ","
-            let lines = try rt.collectIterable(args[0]).map { $0.str() }.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            let lines = try rt.collectIterable((try args.arg(0))).map { $0.str() }.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             let rows = lines.map { PyValue.list(PyList(parseCSVLine($0, delimiter: delim).map { .string($0) })) }
             return .iterator(PyIterator(array: rows))
         }
 
         let dictReader = PyNativeFunction(name: "csv.DictReader") { rt, args, kwargs in
             let delim = kwargs["delimiter"]?.str().first ?? ","
-            let lines = try rt.collectIterable(args[0]).map { $0.str() }.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            let lines = try rt.collectIterable((try args.arg(0))).map { $0.str() }.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             guard let headerLine = lines.first else { return .iterator(PyIterator(array: [])) }
             let headers = parseCSVLine(headerLine, delimiter: delim)
             var dicts: [PyValue] = []
@@ -859,23 +876,23 @@ enum PythonStdlib {
         }
         return PyModule(name: "base64", attributes: [
             "b64encode": .nativeFunction(PyNativeFunction(name: "b64encode") { _, args, _ in
-                .bytes(Array(try toBytes(args[0]).base64EncodedData()))
+                .bytes(Array(try toBytes((try args.arg(0))).base64EncodedData()))
             }),
             "b64decode": .nativeFunction(PyNativeFunction(name: "b64decode") { _, args, _ in
-                let raw = String(decoding: try toBytes(args[0]), as: UTF8.self)
+                let raw = String(decoding: try toBytes((try args.arg(0))), as: UTF8.self)
                 guard let decoded = Data(base64Encoded: raw, options: [.ignoreUnknownCharacters]) else {
                     throw PyRuntimeError.exception("ValueError", "Invalid base64-encoded string")
                 }
                 return .bytes(Array(decoded))
             }),
             "urlsafe_b64encode": .nativeFunction(PyNativeFunction(name: "urlsafe_b64encode") { _, args, _ in
-                let s = try toBytes(args[0]).base64EncodedString()
+                let s = try toBytes((try args.arg(0))).base64EncodedString()
                     .replacingOccurrences(of: "+", with: "-")
                     .replacingOccurrences(of: "/", with: "_")
                 return .bytes(Array(s.utf8))
             }),
             "urlsafe_b64decode": .nativeFunction(PyNativeFunction(name: "urlsafe_b64decode") { _, args, _ in
-                var s = String(decoding: try toBytes(args[0]), as: UTF8.self)
+                var s = String(decoding: try toBytes((try args.arg(0))), as: UTF8.self)
                     .replacingOccurrences(of: "-", with: "+")
                     .replacingOccurrences(of: "_", with: "/")
                 while s.count % 4 != 0 { s.append("=") }
@@ -905,17 +922,17 @@ enum PythonStdlib {
         }
         let hashCls = PyClass(name: "Hash")
         hashCls.attributes["update"] = .nativeFunction(PyNativeFunction(name: "Hash.update") { _, args, _ in
-            guard case .instance(let i) = args[0], let buf = i.nativeData as? HashBuffer else { return .none }
-            if case .bytes(let b) = args[1] { buf.data.append(contentsOf: b) }
+            guard case .instance(let i) = (try args.arg(0)), let buf = i.nativeData as? HashBuffer else { return .none }
+            if case .bytes(let b) = (try args.arg(1)) { buf.data.append(contentsOf: b) }
             else { throw PyRuntimeError.exception("TypeError", "Strings must be encoded before hashing") }
             return .none
         })
         hashCls.attributes["digest"] = .nativeFunction(PyNativeFunction(name: "Hash.digest") { _, args, _ in
-            guard case .instance(let i) = args[0], let buf = i.nativeData as? HashBuffer else { return .bytes([]) }
+            guard case .instance(let i) = (try args.arg(0)), let buf = i.nativeData as? HashBuffer else { return .bytes([]) }
             return .bytes(buf.digestBytes())
         })
         hashCls.attributes["hexdigest"] = .nativeFunction(PyNativeFunction(name: "Hash.hexdigest") { _, args, _ in
-            guard case .instance(let i) = args[0], let buf = i.nativeData as? HashBuffer else { return .string("") }
+            guard case .instance(let i) = (try args.arg(0)), let buf = i.nativeData as? HashBuffer else { return .string("") }
             return .string(buf.digestBytes().map { String(format: "%02x", $0) }.joined())
         })
 
@@ -939,26 +956,26 @@ enum PythonStdlib {
         let parseResultCls = PyClass(name: "ParseResult")
         return PyModule(name: "urllib.parse", attributes: [
             "quote": .nativeFunction(PyNativeFunction(name: "quote") { _, args, kwargs in
-                let safe = (args.count > 1 ? args[1] : kwargs["safe"])?.str() ?? "/"
+                let safe = (args.count > 1 ? (try args.arg(1)) : kwargs["safe"])?.str() ?? "/"
                 var allowed = CharacterSet.alphanumerics
                 allowed.insert(charactersIn: "-._~" + safe)
-                return .string(args[0].str().addingPercentEncoding(withAllowedCharacters: allowed) ?? args[0].str())
+                return .string((try args.arg(0)).str().addingPercentEncoding(withAllowedCharacters: allowed) ?? args[0].str())
             }),
             "unquote": .nativeFunction(PyNativeFunction(name: "unquote") { _, args, _ in
-                .string(args[0].str().removingPercentEncoding ?? args[0].str())
+                .string((try args.arg(0)).str().removingPercentEncoding ?? args[0].str())
             }),
             "quote_plus": .nativeFunction(PyNativeFunction(name: "quote_plus") { _, args, _ in
                 var allowed = CharacterSet.alphanumerics
                 allowed.insert(charactersIn: "-._~")
-                let enc = args[0].str().addingPercentEncoding(withAllowedCharacters: allowed)?.replacingOccurrences(of: "%20", with: "+") ?? args[0].str()
+                let enc = (try args.arg(0)).str().addingPercentEncoding(withAllowedCharacters: allowed)?.replacingOccurrences(of: "%20", with: "+") ?? args[0].str()
                 return .string(enc)
             }),
             "unquote_plus": .nativeFunction(PyNativeFunction(name: "unquote_plus") { _, args, _ in
-                let replaced = args[0].str().replacingOccurrences(of: "+", with: " ")
+                let replaced = (try args.arg(0)).str().replacingOccurrences(of: "+", with: " ")
                 return .string(replaced.removingPercentEncoding ?? replaced)
             }),
             "urlparse": .nativeFunction(PyNativeFunction(name: "urlparse") { _, args, _ in
-                let raw = args[0].str()
+                let raw = (try args.arg(0)).str()
                 let comp = URLComponents(string: raw)
                 let inst = PyInstance(pyClass: parseResultCls)
                 inst.attributes["scheme"] = .string(comp?.scheme ?? "")
@@ -969,14 +986,14 @@ enum PythonStdlib {
                 return .instance(inst)
             }),
             "urljoin": .nativeFunction(PyNativeFunction(name: "urljoin") { _, args, _ in
-                guard let base = URL(string: args[0].str()), let joined = URL(string: args[1].str(), relativeTo: base)?.absoluteURL else {
-                    return .string(args[1].str())
+                guard let base = URL(string: (try args.arg(0)).str()), let joined = URL(string: (try args.arg(1)).str(), relativeTo: base)?.absoluteURL else {
+                    return .string((try args.arg(1)).str())
                 }
                 return .string(joined.absoluteString)
             }),
             "parse_qs": .nativeFunction(PyNativeFunction(name: "parse_qs") { _, args, _ in
                 let d = PyDict()
-                let comps = URLComponents(string: "https://x.invalid/?" + args[0].str())
+                let comps = URLComponents(string: "https://x.invalid/?" + (try args.arg(0)).str())
                 for item in comps?.queryItems ?? [] {
                     let key = PyValue.string(item.name)
                     let val = PyValue.string(item.value ?? "")
@@ -1010,14 +1027,14 @@ enum PythonStdlib {
         }
         return PyModule(name: "copy", attributes: [
             "copy": .nativeFunction(PyNativeFunction(name: "copy.copy") { _, args, _ in
-                switch args[0] {
+                switch (try args.arg(0)) {
                 case .list(let l): return .list(PyList(l.items))
                 case .dict(let d): return .dict(d.copy())
                 case .set(let s): return .set(try PySet(s.elements, frozen: s.isFrozen))
-                default: return args[0]
+                default: return (try args.arg(0))
                 }
             }),
-            "deepcopy": .nativeFunction(PyNativeFunction(name: "copy.deepcopy") { _, args, _ in try deepCopy(args[0]) })
+            "deepcopy": .nativeFunction(PyNativeFunction(name: "copy.deepcopy") { _, args, _ in try deepCopy((try args.arg(0))) })
         ])
     }
 
@@ -1036,15 +1053,15 @@ enum PythonStdlib {
         }
         return PyModule(name: "textwrap", attributes: [
             "wrap": .nativeFunction(PyNativeFunction(name: "textwrap.wrap") { _, args, kwargs in
-                let w = (args.count > 1 ? args[1] : kwargs["width"])?.asInt ?? 70
-                return .list(PyList(wrapText(args[0].str(), width: max(1, w)).map { .string($0) }))
+                let w = (args.count > 1 ? (try args.arg(1)) : kwargs["width"])?.asInt ?? 70
+                return .list(PyList(wrapText((try args.arg(0)).str(), width: max(1, w)).map { .string($0) }))
             }),
             "fill": .nativeFunction(PyNativeFunction(name: "textwrap.fill") { _, args, kwargs in
-                let w = (args.count > 1 ? args[1] : kwargs["width"])?.asInt ?? 70
-                return .string(wrapText(args[0].str(), width: max(1, w)).joined(separator: "\n"))
+                let w = (args.count > 1 ? (try args.arg(1)) : kwargs["width"])?.asInt ?? 70
+                return .string(wrapText((try args.arg(0)).str(), width: max(1, w)).joined(separator: "\n"))
             }),
             "dedent": .nativeFunction(PyNativeFunction(name: "textwrap.dedent") { _, args, _ in
-                let lines = args[0].str().components(separatedBy: "\n")
+                let lines = (try args.arg(0)).str().components(separatedBy: "\n")
                 let nonEmpty = lines.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
                 let minIndent = nonEmpty.map { $0.prefix(while: { $0 == " " || $0 == "\t" }).count }.min() ?? 0
                 return .string(lines.map { line in
@@ -1053,7 +1070,7 @@ enum PythonStdlib {
                 }.joined(separator: "\n"))
             }),
             "indent": .nativeFunction(PyNativeFunction(name: "textwrap.indent") { _, args, _ in
-                let text = args[0].str(), prefix = args[1].str()
+                let text = (try args.arg(0)).str(), prefix = (try args.arg(1)).str()
                 return .string(text.components(separatedBy: "\n").map { $0.isEmpty ? $0 : prefix + $0 }.joined(separator: "\n"))
             })
         ])
@@ -1062,10 +1079,10 @@ enum PythonStdlib {
     private static func buildPPrintModule() -> PyModule {
         return PyModule(name: "pprint", attributes: [
             "pformat": .nativeFunction(PyNativeFunction(name: "pprint.pformat") { rt, args, _ in
-                .string(try rt.reprValue(args[0]))
+                .string(try rt.reprValue((try args.arg(0))))
             }),
             "pprint": .nativeFunction(PyNativeFunction(name: "pprint.pprint") { rt, args, _ in
-                rt.writeStdout((try rt.reprValue(args[0])) + "\n")
+                rt.writeStdout((try rt.reprValue((try args.arg(0)))) + "\n")
                 return .none
             })
         ])
@@ -1130,7 +1147,7 @@ enum PythonStdlib {
         return PyModule(name: "dataclasses", attributes: [
             "dataclass": .nativeFunction(decorator),
             "asdict": .nativeFunction(PyNativeFunction(name: "dataclasses.asdict") { _, args, _ in
-                guard case .instance(let inst) = args[0] else { throw PyRuntimeError.exception("TypeError", "asdict() should be called on dataclass instances") }
+                guard case .instance(let inst) = (try args.arg(0)) else { throw PyRuntimeError.exception("TypeError", "asdict() should be called on dataclass instances") }
                 let d = PyDict()
                 for (k, v) in inst.attributes { try d.set(.string(k), to: v) }
                 return .dict(d)
@@ -1150,5 +1167,35 @@ enum PythonStdlib {
                 return .int(PyBigInt(autoCounter))
             })
         ])
+    }
+}
+
+extension NSRegularExpression {
+    /// Collects matches while enforcing a wall-clock budget, so catastrophic backtracking in
+    /// model-written patterns raises a Python `TimeoutError` instead of hanging the interpreter.
+    func boundedMatches(
+        in text: String,
+        options: NSRegularExpression.MatchingOptions = [],
+        range: NSRange,
+        limit: Int = 200_000,
+        budget: TimeInterval = 2.0
+    ) throws -> [NSTextCheckingResult] {
+        let deadline = Date().addingTimeInterval(budget)
+        var out: [NSTextCheckingResult] = []
+        var timedOut = false
+        enumerateMatches(in: text, options: options.union(.reportProgress), range: range) { match, _, stop in
+            if let match {
+                out.append(match)
+                if out.count >= limit { stop.pointee = true; return }
+            }
+            if Date() > deadline {
+                timedOut = true
+                stop.pointee = true
+            }
+        }
+        if timedOut {
+            throw PyRuntimeError.exception("TimeoutError", "regular expression exceeded its time budget (likely catastrophic backtracking)")
+        }
+        return out
     }
 }

@@ -199,4 +199,72 @@ final class PythonInterpreterTests: XCTestCase {
         XCTAssertNotNil(fileIO.error)
         XCTAssertTrue(fileIO.error?.contains("PermissionError") == true)
     }
+
+    /// Model-written code must surface Python errors, never crash the host app.
+    func testHostileInputsRaisePythonErrorsInsteadOfCrashing() {
+        let cases: [(String, String)] = [
+            ("import re\nre.search('foo')", "TypeError"),
+            ("import statistics\nstatistics.median()", "TypeError"),
+            ("import re\nre.search('a', 'a').start(99)", "IndexError"),
+            ("[1, 2, 3].index(1, 5, 2)", "ValueError"),
+            ("'ab' * (2**62)", "MemoryError"),
+            ("import random\nrandom.randint(-2**62, 2**62)", "OverflowError"),
+            ("import datetime\ndatetime.timedelta(seconds=1e300)", "OverflowError"),
+            ("x = 1 << 65000\nx * x", "OverflowError"),
+            ("pow(2, 1 << 65000, (1 << 65000) - 1)", "OverflowError"),
+            ("s = 'a' * 1000000\nfor _ in range(12):\n    s = s + s", "MemoryError"),
+            ("'a'.ljust(10**12)", "MemoryError"),
+            ("f'{1:999999999999}'", "ValueError"),
+            ("import random\nrandom.choices([1], k=10**9)", "MemoryError"),
+            ("import decimal\ndecimal.Decimal(float('inf'))", "ValueError"),
+            ("import itertools\nitertools.combinations_with_replacement('abc', 2**62)", "MemoryError"),
+            ("import json\na = []\na.append(a)\njson.dumps(a)", "ValueError"),
+            ("a = []\na.append(a)\nb = []\nb.append(b)\na == b", "RecursionError"),
+            ("import re\nre.search('(a+)+$', 'a' * 35 + '!')", "TimeoutError"),
+        ]
+        for (code, expected) in cases {
+            let res = run(code)
+            XCTAssertTrue(res.error?.contains(expected) == true, "\(code) -> \(String(describing: res.error))")
+        }
+    }
+
+    func testRecursiveAndDeeplyNestedValues() {
+        XCTAssertEqual(run("a = []\na.append(a)\na").result, "[[...]]")
+        XCTAssertEqual(run("d = {}\nd['self'] = d\nd").result, "{'self': {...}}")
+        XCTAssertEqual(run("a = []\na.append(a)\na == a").result, "True")
+        // Freeing a long chain must not recurse through deinit and overflow the stack.
+        let chain = run("a = []\nfor i in range(100000):\n    a = [a]\na = None\n'ok'")
+        XCTAssertEqual(chain.result, "'ok'", String(describing: chain.error))
+        XCTAssertEqual(run("a = [1, 2, 3]\na[2:1] = [9]\na").result, "[1, 2, 9, 3]")
+        XCTAssertEqual(run("len(range(-2**63, 2**63 - 1))").result, "9223372036854775807")
+        XCTAssertEqual(run("'abc'.replace('', '-')").result, "'-a-b-c-'")
+    }
+
+    func testWithStatementDoesNotSwallowReturn() {
+        let res = run("""
+        class C:
+            def __enter__(self): return self
+            def __exit__(self, *a): return True
+        def f():
+            with C():
+                return 42
+            return 0
+        f()
+        """)
+        XCTAssertEqual(res.result, "42")
+    }
+
+    func testSleepHonorsDeadlineAndSessionSurvivesTimeouts() async {
+        let start = Date()
+        let res = PythonRuntime(timeout: 1).execute("import time\nfor _ in range(200):\n    time.sleep(1)")
+        XCTAssertTrue(res.error?.contains("TimeoutError") == true, String(describing: res.error))
+        XCTAssertLessThan(Date().timeIntervalSince(start), 3)
+
+        let session = PythonSession(timeout: 1)
+        _ = await session.execute("keep = 7")
+        let slow = await session.execute("while True:\n    pass")
+        XCTAssertNotNil(slow.error) // step limit or timeout, whichever comes first
+        let after = await session.execute("keep")
+        XCTAssertEqual(after.result, "7")
+    }
 }

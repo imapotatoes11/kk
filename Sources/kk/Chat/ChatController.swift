@@ -421,7 +421,8 @@ final class ChatController: ObservableObject {
                     guard !calls.isEmpty else { break }
 
                     // Register running tool activities in the UI before executing.
-                    let initialActivities = calls.map(ToolExecutor.initialActivity(for:))
+                    let initialActivities = calls.map(Self.uniqueInitialActivity(for:))
+                    let activityBase = self.messages.first(where: { $0.id == assistantID })?.toolActivities.count ?? 0
                     if let index = self.messages.firstIndex(where: { $0.id == assistantID }) {
                         self.messages[index].toolActivities.append(contentsOf: initialActivities)
                     }
@@ -432,11 +433,14 @@ final class ChatController: ObservableObject {
                         executor: toolExecutor,
                         webEnabled: webEnabled,
                         pythonEnabled: pythonEnabled,
-                        onUpdate: { [weak self] activity in
+                        onUpdate: { [weak self] index, activity in
                             guard let self, self.activeGenerationID == generationID,
-                                  let msgIdx = self.messages.firstIndex(where: { $0.id == assistantID }),
-                                  let actIdx = self.messages[msgIdx].toolActivities.firstIndex(where: { $0.id == activity.id }) else { return }
-                            self.messages[msgIdx].toolActivities[actIdx] = activity
+                                  let msgIdx = self.messages.firstIndex(where: { $0.id == assistantID }) else { return }
+                            let actIdx = activityBase + index
+                            guard self.messages[msgIdx].toolActivities.indices.contains(actIdx) else { return }
+                            var updated = activity
+                            updated.id = self.messages[msgIdx].toolActivities[actIdx].id
+                            self.messages[msgIdx].toolActivities[actIdx] = updated
                         }
                     )
 
@@ -521,6 +525,12 @@ final class ChatController: ObservableObject {
         guard isStreaming else { return }
         let stoppedID = messages.last(where: { $0.role == .assistant })?.id
         defer { if let stoppedID { checkAnswer(stoppedID) } }
+        // Tool updates are ignored once the generation ID rotates, so settle spinners now.
+        if let stoppedID, let index = messages.firstIndex(where: { $0.id == stoppedID }) {
+            for actIdx in messages[index].toolActivities.indices where messages[index].toolActivities[actIdx].status.isRunning {
+                messages[index].toolActivities[actIdx].status = .failed("Stopped")
+            }
+        }
         if let stoppedID { registerStoppedScreenAnnotations(stoppedID) }
         finishThinking()
         activeGenerationID = UUID()
@@ -709,7 +719,8 @@ final class ChatController: ObservableObject {
                             }
                             let calls = accumulator.build()
                             guard !calls.isEmpty else { break }
-                            let initialActivities = calls.map(ToolExecutor.initialActivity(for:))
+                            let initialActivities = calls.map(Self.uniqueInitialActivity(for:))
+                            let activityBase = answer.toolActivities.count
                             answer.toolActivities.append(contentsOf: initialActivities)
                             var preview = revised
                             preview[answerIndex] = answer
@@ -720,13 +731,17 @@ final class ChatController: ObservableObject {
                                 executor: self.toolExecutor,
                                 webEnabled: webEnabled,
                                 pythonEnabled: pythonEnabled,
-                                onUpdate: { activity in
-                                    if let actIdx = answer.toolActivities.firstIndex(where: { $0.id == activity.id }) {
-                                        answer.toolActivities[actIdx] = activity
-                                        var p = revised
-                                        p[answerIndex] = answer
-                                        self.revisionPreview = p
-                                    }
+                                onUpdate: { index, activity in
+                                    // A cancelled revision must not resurrect its preview.
+                                    guard self.revisionID == id else { return }
+                                    let actIdx = activityBase + index
+                                    guard answer.toolActivities.indices.contains(actIdx) else { return }
+                                    var updated = activity
+                                    updated.id = answer.toolActivities[actIdx].id
+                                    answer.toolActivities[actIdx] = updated
+                                    var p = revised
+                                    p[answerIndex] = answer
+                                    self.revisionPreview = p
                                 }
                             )
                             try Task.checkCancellation()
@@ -767,12 +782,18 @@ final class ChatController: ObservableObject {
         }
     }
 
+    private static func uniqueInitialActivity(for call: APIToolCall) -> ToolActivity {
+        var activity = ToolExecutor.initialActivity(for: call)
+        activity.id = "\(call.id)#\(UUID().uuidString)"
+        return activity
+    }
+
     private func executeToolCalls(
         _ calls: [APIToolCall],
         executor: ToolExecutor,
         webEnabled: Bool,
         pythonEnabled: Bool,
-        onUpdate: @MainActor (ToolActivity) -> Void
+        onUpdate: @MainActor (Int, ToolActivity) -> Void
     ) async -> [ToolExecutor.ExecutionOutcome] {
         var results = Array<ToolExecutor.ExecutionOutcome?>(repeating: nil, count: calls.count)
         await withTaskGroup(of: (Int, ToolExecutor.ExecutionOutcome).self) { group in
@@ -784,7 +805,7 @@ final class ChatController: ObservableObject {
             }
             for await (index, outcome) in group {
                 results[index] = outcome
-                onUpdate(outcome.activity)
+                onUpdate(index, outcome.activity)
             }
         }
         return results.compactMap { $0 }

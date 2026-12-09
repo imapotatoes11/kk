@@ -213,22 +213,26 @@ struct ToolExecutor: Sendable {
         if let notice = output.notice {
             lines.append("Note: \(notice)")
         }
-        lines.append("<untrusted_web_content>")
+        if output.results.isEmpty {
+            lines.append("No results found. Try rephrasing the query or using fewer, more specific keywords.")
+            return lines.joined(separator: "\n\n")
+        }
+        var blocks: [String] = []
         for (idx, item) in output.results.enumerated() {
             var block = "[\(idx + 1)] \(item.title)\nURL: \(item.url)"
             if !item.snippet.isEmpty {
                 block += "\nSnippet: \(item.snippet)"
             }
-            lines.append(block)
+            blocks.append(block)
         }
-        lines.append("</untrusted_web_content>")
+        lines.append(Self.wrapUntrusted(blocks.joined(separator: "\n\n")))
         return lines.joined(separator: "\n\n")
     }
 
     private func formatBrowseOutput(_ page: WebBrowseOutput) -> String {
+        // Tool-generated facts stay outside the untrusted block; everything the page controls
+        // (title, description, body, link labels) goes inside it.
         var header = ["URL: \(page.url)"]
-        if !page.title.isEmpty { header.append("Title: \(page.title)") }
-        if !page.description.isEmpty { header.append("Description: \(page.description)") }
         if let via = page.via { header.append("Retrieved via: \(via)") }
         if page.findMatched == false { header.append("Note: the find phrase was not found on this page; showing text from the requested offset instead.") }
         let endOffset = page.offset + page.returnedLength
@@ -238,15 +242,29 @@ struct ToolExecutor: Sendable {
             header.append("Showing characters \(page.offset)–\(endOffset) of \(page.totalLength).")
         }
 
-        var parts = [
-            header.joined(separator: "\n"),
-            "<untrusted_web_content>\n\(page.excerpt)\n</untrusted_web_content>"
-        ]
+        var pageParts: [String] = []
+        if !page.title.isEmpty { pageParts.append("Title: \(String(page.title.prefix(300)))") }
+        if !page.description.isEmpty { pageParts.append("Description: \(String(page.description.prefix(500)))") }
+        pageParts.append(page.excerpt)
         if !page.links.isEmpty {
-            let linkList = page.links.prefix(12).map { "- \($0.text): \($0.url)" }.joined(separator: "\n")
-            parts.append("Links on page:\n\(linkList)")
+            let linkList = page.links.prefix(12).map { "- \(String($0.text.prefix(120))): \($0.url)" }.joined(separator: "\n")
+            pageParts.append("Links on page:\n\(linkList)")
         }
-        return parts.joined(separator: "\n\n")
+        return header.joined(separator: "\n") + "\n\n" + Self.wrapUntrusted(pageParts.joined(separator: "\n\n"))
+    }
+
+    static let untrustedOpenTag = "<untrusted_web_content>"
+    static let untrustedCloseTag = "</untrusted_web_content>"
+
+    /// Wraps fetched text in the untrusted-content markers, defusing any copies of the
+    /// markers inside it so a page can't close the block early and pose as tool output.
+    static func wrapUntrusted(_ text: String) -> String {
+        let defused = text.replacingOccurrences(
+            of: #"<\s*/?\s*untrusted_web_content\s*>"#,
+            with: "[removed marker]",
+            options: [.regularExpression, .caseInsensitive]
+        )
+        return "\(untrustedOpenTag)\n\(defused)\n\(untrustedCloseTag)"
     }
 
     static func parseArguments(_ raw: String) -> [String: Any] {

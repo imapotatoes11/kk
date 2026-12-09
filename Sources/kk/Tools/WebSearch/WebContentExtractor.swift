@@ -367,7 +367,7 @@ enum WebContentExtractor {
             guard !code.isEmpty else { return }
             b.appendInline("`" + code.replacingOccurrences(of: "`", with: "'") + "`", raw: true)
         case "ul", "ol", "menu", "dir":
-            b.beginList(ordered: tag == "ol", start: Int(node.attr("start") ?? "") ?? 1)
+            b.beginList(ordered: tag == "ol", start: max(-1_000_000, min(1_000_000, Int(node.attr("start") ?? "") ?? 1)))
             renderChildren(node, into: &b)
             b.endList()
         case "li":
@@ -622,7 +622,7 @@ private struct TextBuilder {
         if var list = lists.last {
             if list.ordered {
                 marker = "\(list.counter). "
-                list.counter += 1
+                list.counter &+= 1
                 lists[lists.count - 1] = list
             }
         }

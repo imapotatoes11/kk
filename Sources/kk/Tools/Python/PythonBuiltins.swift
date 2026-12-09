@@ -57,12 +57,12 @@ extension PythonRuntime {
 
         let intClass = PyClass(name: "int", bases: [objClass]) { rt, args, kwargs in
             if args.isEmpty { return .int(.zero) }
-            let baseVal = (args.count >= 2 ? args[1] : kwargs["base"])
+            let baseVal = (args.count >= 2 ? (try args.arg(1)) : kwargs["base"])
             if let baseVal {
                 guard let base = baseVal.asInt, base == 0 || (2...36).contains(base) else {
                     throw PyRuntimeError.exception("ValueError", "int() base must be >= 2 and <= 36, or 0")
                 }
-                guard case .string(let s) = args[0] else {
+                guard case .string(let s) = (try args.arg(0)) else {
                     throw PyRuntimeError.exception("TypeError", "int() can't convert non-string with explicit base")
                 }
                 var trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -87,7 +87,7 @@ extension PythonRuntime {
                 }
                 return .int(neg ? -big : big)
             }
-            switch args[0] {
+            switch (try args.arg(0)) {
             case .int(let n): return .int(n)
             case .bool(let b): return .int(b ? .one : .zero)
             case .float(let f):
@@ -102,17 +102,17 @@ extension PythonRuntime {
                 return .int(big)
             case .instance(let inst):
                 if let fn = inst.pyClass.lookupAttribute("__int__") {
-                    return try rt.callBound(fn, receiver: args[0], args: [], kwargs: [:])
+                    return try rt.callBound(fn, receiver: (try args.arg(0)), args: [], kwargs: [:])
                 }
                 throw PyRuntimeError.exception("TypeError", "int() argument must be a string or a real number, not '\(inst.pyClass.name)'")
             default:
-                throw PyRuntimeError.exception("TypeError", "int() argument must be a string or a real number, not '\(args[0].typeName)'")
+                throw PyRuntimeError.exception("TypeError", "int() argument must be a string or a real number, not '\((try args.arg(0)).typeName)'")
             }
         }
         intClass.attributes["from_bytes"] = .nativeFunction(PyNativeFunction(name: "int.from_bytes") { _, args, kwargs in
             guard let first = args.first else { throw PyRuntimeError.exception("TypeError", "from_bytes() missing bytes argument") }
             guard case .bytes(let b) = first else { throw PyRuntimeError.exception("TypeError", "expected bytes") }
-            let byteorder = (args.count > 1 ? args[1] : kwargs["byteorder"])?.str() ?? "big"
+            let byteorder = (args.count > 1 ? (try args.arg(1)) : kwargs["byteorder"])?.str() ?? "big"
             let signed = (kwargs["signed"]?.isTruthy) ?? false
             let ordered = byteorder == "little" ? Array(b.reversed()) : b
             var acc = PyBigInt.zero
@@ -126,7 +126,7 @@ extension PythonRuntime {
 
         let floatClass = PyClass(name: "float", bases: [objClass]) { rt, args, _ in
             if args.isEmpty { return .float(0.0) }
-            switch args[0] {
+            switch (try args.arg(0)) {
             case .float(let f): return .float(f)
             case .int(let n): return .float(n.doubleValue)
             case .bool(let b): return .float(b ? 1.0 : 0.0)
@@ -141,18 +141,18 @@ extension PythonRuntime {
                 return .float(f)
             case .instance(let inst):
                 if let fn = inst.pyClass.lookupAttribute("__float__") {
-                    return try rt.callBound(fn, receiver: args[0], args: [], kwargs: [:])
+                    return try rt.callBound(fn, receiver: (try args.arg(0)), args: [], kwargs: [:])
                 }
                 throw PyRuntimeError.exception("TypeError", "float() argument must be a string or a real number")
             default:
-                throw PyRuntimeError.exception("TypeError", "float() argument must be a string or a real number, not '\(args[0].typeName)'")
+                throw PyRuntimeError.exception("TypeError", "float() argument must be a string or a real number, not '\((try args.arg(0)).typeName)'")
             }
         }
         builtins["float"] = .classObject(floatClass)
 
         let complexClass = PyClass(name: "complex", bases: [objClass]) { _, args, kwargs in
             let realArg = args.first ?? kwargs["real"]
-            let imagArg = (args.count > 1 ? args[1] : kwargs["imag"])
+            let imagArg = (args.count > 1 ? (try args.arg(1)) : kwargs["imag"])
             if realArg == nil && imagArg == nil { return .complex(PyComplex(real: 0, imag: 0)) }
             if case .string(let s) = realArg, imagArg == nil {
                 let t = s.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "(", with: "").replacingOccurrences(of: ")", with: "")
@@ -241,7 +241,7 @@ extension PythonRuntime {
         }
         dictClass.attributes["fromkeys"] = .nativeFunction(PyNativeFunction(name: "dict.fromkeys") { rt, args, _ in
             guard let keysArg = args.first else { throw PyRuntimeError.exception("TypeError", "fromkeys expected at least 1 argument") }
-            let val = args.count > 1 ? args[1] : .none
+            let val = args.count > 1 ? (try args.arg(1)) : .none
             let d = PyDict()
             for k in try rt.collectIterable(keysArg) { try d.set(k, to: val) }
             return .dict(d)
@@ -266,13 +266,13 @@ extension PythonRuntime {
             let step: Int
             switch args.count {
             case 1:
-                guard let e = args[0].asInt else { throw PyRuntimeError.exception("TypeError", "range() integer end argument expected") }
+                guard let e = (try args.arg(0)).asInt else { throw PyRuntimeError.exception("TypeError", "range() integer end argument expected") }
                 start = 0; stop = e; step = 1
             case 2:
-                guard let s = args[0].asInt, let e = args[1].asInt else { throw PyRuntimeError.exception("TypeError", "range() integer arguments expected") }
+                guard let s = (try args.arg(0)).asInt, let e = (try args.arg(1)).asInt else { throw PyRuntimeError.exception("TypeError", "range() integer arguments expected") }
                 start = s; stop = e; step = 1
             case 3:
-                guard let s = args[0].asInt, let e = args[1].asInt, let st = args[2].asInt else { throw PyRuntimeError.exception("TypeError", "range() integer arguments expected") }
+                guard let s = (try args.arg(0)).asInt, let e = (try args.arg(1)).asInt, let st = (try args.arg(2)).asInt else { throw PyRuntimeError.exception("TypeError", "range() integer arguments expected") }
                 guard st != 0 else { throw PyRuntimeError.exception("ValueError", "range() arg 3 must not be zero") }
                 start = s; stop = e; step = st
             default:
@@ -288,9 +288,9 @@ extension PythonRuntime {
                 return v.asInt
             }
             switch args.count {
-            case 1: return .slice(PySlice(start: nil, stop: optInt(args[0]), step: nil))
-            case 2: return .slice(PySlice(start: optInt(args[0]), stop: optInt(args[1]), step: nil))
-            case 3: return .slice(PySlice(start: optInt(args[0]), stop: optInt(args[1]), step: optInt(args[2])))
+            case 1: return .slice(PySlice(start: nil, stop: optInt((try args.arg(0))), step: nil))
+            case 2: return .slice(PySlice(start: optInt((try args.arg(0))), stop: optInt((try args.arg(1))), step: nil))
+            case 3: return .slice(PySlice(start: optInt((try args.arg(0))), stop: optInt((try args.arg(1))), step: optInt((try args.arg(2)))))
             default: throw PyRuntimeError.exception("TypeError", "slice expected 1 to 3 arguments")
             }
         }
@@ -317,23 +317,23 @@ extension PythonRuntime {
 
         reg("len") { rt, args, _ in
             guard args.count == 1 else { throw PyRuntimeError.exception("TypeError", "len() takes exactly one argument") }
-            return .int(PyBigInt(try rt.lengthOf(args[0])))
+            return .int(PyBigInt(try rt.lengthOf((try args.arg(0)))))
         }
 
         reg("abs") { rt, args, _ in
             guard args.count == 1 else { throw PyRuntimeError.exception("TypeError", "abs() takes exactly one argument") }
-            if case .instance(let inst) = args[0], let fn = inst.pyClass.lookupAttribute("__abs__") {
-                return try rt.callBound(fn, receiver: args[0], args: [], kwargs: [:])
+            if case .instance(let inst) = (try args.arg(0)), let fn = inst.pyClass.lookupAttribute("__abs__") {
+                return try rt.callBound(fn, receiver: (try args.arg(0)), args: [], kwargs: [:])
             }
-            if let n = args[0].asBigInt { return .int(n.magnitude) }
-            if case .float(let f) = args[0] { return .float(abs(f)) }
-            if case .complex(let c) = args[0] { return .float(hypot(c.real, c.imag)) }
-            throw PyRuntimeError.exception("TypeError", "bad operand type for abs(): '\(args[0].typeName)'")
+            if let n = (try args.arg(0)).asBigInt { return .int(n.magnitude) }
+            if case .float(let f) = (try args.arg(0)) { return .float(abs(f)) }
+            if case .complex(let c) = (try args.arg(0)) { return .float(hypot(c.real, c.imag)) }
+            throw PyRuntimeError.exception("TypeError", "bad operand type for abs(): '\((try args.arg(0)).typeName)'")
         }
 
         reg("round") { _, args, kwargs in
             guard let first = args.first else { throw PyRuntimeError.exception("TypeError", "round() missing required argument") }
-            let ndigitsVal = args.count > 1 ? args[1] : kwargs["ndigits"]
+            let ndigitsVal = args.count > 1 ? (try args.arg(1)) : kwargs["ndigits"]
             if ndigitsVal == nil || { if case .none = ndigitsVal! { return true }; return false }() {
                 if let n = first.asBigInt { return .int(n) }
                 guard let f = first.asDouble else { throw PyRuntimeError.exception("TypeError", "type \(first.typeName) doesn't define __round__") }
@@ -357,36 +357,41 @@ extension PythonRuntime {
 
         reg("pow") { rt, args, kwargs in
             guard args.count >= 2 else { throw PyRuntimeError.exception("TypeError", "pow expected at least 2 arguments") }
-            let mod = args.count >= 3 ? args[2] : kwargs["mod"]
+            let mod = args.count >= 3 ? (try args.arg(2)) : kwargs["mod"]
             if let mod, case .none = mod {
-                return try rt.evalBinaryOp("**", lhs: args[0], rhs: args[1])
+                return try rt.evalBinaryOp("**", lhs: (try args.arg(0)), rhs: (try args.arg(1)))
             } else if let mod {
-                guard let a = args[0].asBigInt, let b = args[1].asBigInt, let m = mod.asBigInt else {
+                guard let a = (try args.arg(0)).asBigInt, let b = (try args.arg(1)).asBigInt, let m = mod.asBigInt else {
                     throw PyRuntimeError.exception("TypeError", "pow() 3rd argument only allowed when all arguments are integers")
+                }
+                // Square-and-multiply costs ~bits(exp) * words(mod)^2; refuse work that would stall the sandbox.
+                let modWords = m.bitLength / 32 + 1
+                guard b.bitLength <= 200_000_000 / (modWords * modWords) else {
+                    throw PyRuntimeError.exception("OverflowError", "pow() operands too large for the sandbox")
                 }
                 do { return .int(try a.raised(to: b, modulus: m)) }
                 catch PyBigIntError.divisionByZero { throw PyRuntimeError.exception("ValueError", "pow() 3rd argument cannot be 0") }
                 catch PyBigIntError.notInvertible { throw PyRuntimeError.exception("ValueError", "base is not invertible for the given modulus") }
                 catch { throw PyRuntimeError.exception("OverflowError", "pow() overflow") }
             }
-            return try rt.evalBinaryOp("**", lhs: args[0], rhs: args[1])
+            return try rt.evalBinaryOp("**", lhs: (try args.arg(0)), rhs: (try args.arg(1)))
         }
 
         reg("divmod") { rt, args, _ in
             guard args.count == 2 else { throw PyRuntimeError.exception("TypeError", "divmod expected 2 arguments") }
-            if let a = args[0].asBigInt, let b = args[1].asBigInt {
+            if let a = (try args.arg(0)).asBigInt, let b = (try args.arg(1)).asBigInt {
                 guard !b.isZero else { throw PyRuntimeError.exception("ZeroDivisionError", "integer division or modulo by zero") }
                 let (q, r) = PyBigInt.pythonDivMod(a, b)
                 return .tuple([.int(q), .int(r)])
             }
-            let q = try rt.evalBinaryOp("//", lhs: args[0], rhs: args[1])
-            let r = try rt.evalBinaryOp("%", lhs: args[0], rhs: args[1])
+            let q = try rt.evalBinaryOp("//", lhs: (try args.arg(0)), rhs: (try args.arg(1)))
+            let r = try rt.evalBinaryOp("%", lhs: (try args.arg(0)), rhs: (try args.arg(1)))
             return .tuple([q, r])
         }
 
         reg("sum") { rt, args, kwargs in
             guard let first = args.first else { throw PyRuntimeError.exception("TypeError", "sum() missing iterable") }
-            var total: PyValue = args.count > 1 ? args[1] : (kwargs["start"] ?? .int(.zero))
+            var total: PyValue = args.count > 1 ? (try args.arg(1)) : (kwargs["start"] ?? .int(.zero))
             let items = try rt.collectIterable(first)
             for item in items {
                 total = try rt.evalBinaryOp("+", lhs: total, rhs: item)
@@ -404,7 +409,7 @@ extension PythonRuntime {
 
         reg("all") { rt, args, _ in
             guard args.count == 1 else { throw PyRuntimeError.exception("TypeError", "all() takes exactly one argument") }
-            let it = try rt.makeIterator(args[0])
+            let it = try rt.makeIterator((try args.arg(0)))
             while let item = try it.next(in: rt) {
                 if try !rt.truthy(item) { return .bool(false) }
             }
@@ -413,7 +418,7 @@ extension PythonRuntime {
 
         reg("any") { rt, args, _ in
             guard args.count == 1 else { throw PyRuntimeError.exception("TypeError", "any() takes exactly one argument") }
-            let it = try rt.makeIterator(args[0])
+            let it = try rt.makeIterator((try args.arg(0)))
             while let item = try it.next(in: rt) {
                 if try rt.truthy(item) { return .bool(true) }
             }
@@ -422,7 +427,7 @@ extension PythonRuntime {
 
         reg("enumerate") { rt, args, kwargs in
             guard let first = args.first else { throw PyRuntimeError.exception("TypeError", "enumerate() missing iterable") }
-            var idx = (args.count > 1 ? args[1] : kwargs["start"])?.asInt ?? 0
+            var idx = (args.count > 1 ? (try args.arg(1)) : kwargs["start"])?.asInt ?? 0
             let it = try rt.makeIterator(first)
             return .iterator(PyIterator { rt in
                 guard let val = try it.next(in: rt) else { return nil }
@@ -459,7 +464,7 @@ extension PythonRuntime {
 
         reg("map") { rt, args, _ in
             guard args.count >= 2 else { throw PyRuntimeError.exception("TypeError", "map() must have at least two arguments") }
-            let fn = args[0]
+            let fn = (try args.arg(0))
             let iterators = try args.dropFirst().map { try rt.makeIterator($0) }
             return .iterator(PyIterator { rt in
                 var callArgs: [PyValue] = []
@@ -473,8 +478,8 @@ extension PythonRuntime {
 
         reg("filter") { rt, args, _ in
             guard args.count == 2 else { throw PyRuntimeError.exception("TypeError", "filter expected 2 arguments") }
-            let fn = args[0]
-            let it = try rt.makeIterator(args[1])
+            let fn = (try args.arg(0))
+            let it = try rt.makeIterator((try args.arg(1)))
             return .iterator(PyIterator { rt in
                 while let item = try it.next(in: rt) {
                     let keep: Bool
@@ -496,18 +501,18 @@ extension PythonRuntime {
 
         reg("reversed") { rt, args, _ in
             guard args.count == 1 else { throw PyRuntimeError.exception("TypeError", "reversed() takes exactly one argument") }
-            if case .range(let r) = args[0] {
+            if case .range(let r) = (try args.arg(0)) {
                 let items = (0..<r.count).reversed().compactMap { r[$0] }.map { PyValue.int(PyBigInt($0)) }
                 return .iterator(PyIterator(array: items))
             }
-            let items = try rt.collectIterable(args[0])
+            let items = try rt.collectIterable((try args.arg(0)))
             return .iterator(PyIterator(array: Array(items.reversed())))
         }
 
         reg("iter") { rt, args, _ in
             guard let first = args.first else { throw PyRuntimeError.exception("TypeError", "iter expected at least 1 argument") }
             if args.count == 2 {
-                let sentinel = args[1]
+                let sentinel = (try args.arg(1))
                 return .iterator(PyIterator { rt in
                     let val = try rt.callValue(first, args: [], kwargs: [:])
                     if try rt.valuesEqual(val, sentinel) { return nil }
@@ -524,54 +529,54 @@ extension PythonRuntime {
                     do {
                         return try rt.callBound(nextFn, receiver: first, args: [], kwargs: [:])
                     } catch let err as PyRuntimeError where err.exceptionValue.typeName == "StopIteration" {
-                        if args.count >= 2 { return args[1] }
+                        if args.count >= 2 { return (try args.arg(1)) }
                         throw err
                     }
                 }
                 throw PyRuntimeError.exception("TypeError", "'\(first.typeName)' object is not an iterator")
             }
             if let val = try it.next(in: rt) { return val }
-            if args.count >= 2 { return args[1] }
+            if args.count >= 2 { return (try args.arg(1)) }
             throw PyRuntimeError.exception("StopIteration", "")
         }
 
         reg("chr") { _, args, _ in
-            guard args.count == 1, let code = args[0].asInt, code >= 0, let scalar = UnicodeScalar(code) else {
+            guard args.count == 1, let code = (try args.arg(0)).asInt, code >= 0, let scalar = UnicodeScalar(code) else {
                 throw PyRuntimeError.exception("ValueError", "chr() arg not in range(0x110000)")
             }
             return .string(String(scalar))
         }
 
         reg("ord") { _, args, _ in
-            guard args.count == 1, case .string(let s) = args[0], s.unicodeScalars.count == 1, let scalar = s.unicodeScalars.first else {
+            guard args.count == 1, case .string(let s) = (try args.arg(0)), s.unicodeScalars.count == 1, let scalar = s.unicodeScalars.first else {
                 throw PyRuntimeError.exception("TypeError", "ord() expected a character")
             }
             return .int(PyBigInt(Int(scalar.value)))
         }
 
         reg("bin") { _, args, _ in
-            guard args.count == 1, let n = args[0].asBigInt else { throw PyRuntimeError.exception("TypeError", "bin() requires an integer") }
+            guard args.count == 1, let n = (try args.arg(0)).asBigInt else { throw PyRuntimeError.exception("TypeError", "bin() requires an integer") }
             return .string((n.isNegative ? "-0b" : "0b") + n.magnitude.toString(radix: 2))
         }
 
         reg("oct") { _, args, _ in
-            guard args.count == 1, let n = args[0].asBigInt else { throw PyRuntimeError.exception("TypeError", "oct() requires an integer") }
+            guard args.count == 1, let n = (try args.arg(0)).asBigInt else { throw PyRuntimeError.exception("TypeError", "oct() requires an integer") }
             return .string((n.isNegative ? "-0o" : "0o") + n.magnitude.toString(radix: 8))
         }
 
         reg("hex") { _, args, _ in
-            guard args.count == 1, let n = args[0].asBigInt else { throw PyRuntimeError.exception("TypeError", "hex() requires an integer") }
+            guard args.count == 1, let n = (try args.arg(0)).asBigInt else { throw PyRuntimeError.exception("TypeError", "hex() requires an integer") }
             return .string((n.isNegative ? "-0x" : "0x") + n.magnitude.toString(radix: 16))
         }
 
         reg("repr") { rt, args, _ in
             guard args.count == 1 else { throw PyRuntimeError.exception("TypeError", "repr() takes exactly one argument") }
-            return .string(try rt.reprValue(args[0]))
+            return .string(try rt.reprValue((try args.arg(0))))
         }
 
         reg("ascii") { rt, args, _ in
             guard args.count == 1 else { throw PyRuntimeError.exception("TypeError", "ascii() takes exactly one argument") }
-            let raw = try rt.reprValue(args[0])
+            let raw = try rt.reprValue((try args.arg(0)))
             var out = ""
             for scalar in raw.unicodeScalars {
                 if scalar.value >= 32 && scalar.value < 127 { out.unicodeScalars.append(scalar) }
@@ -584,48 +589,48 @@ extension PythonRuntime {
 
         reg("format") { _, args, _ in
             guard let first = args.first else { throw PyRuntimeError.exception("TypeError", "format() takes at least 1 argument") }
-            let spec = args.count > 1 ? args[1].str() : ""
+            let spec = args.count > 1 ? (try args.arg(1)).str() : ""
             return .string(try PyFormat.format(first, spec: spec))
         }
 
         reg("hash") { _, args, _ in
             guard args.count == 1 else { throw PyRuntimeError.exception("TypeError", "hash() takes exactly one argument") }
-            let key = try PyHashKey(args[0])
+            let key = try PyHashKey((try args.arg(0)))
             return .int(PyBigInt(key.hashValue))
         }
 
         reg("id") { _, args, _ in
             guard args.count == 1 else { throw PyRuntimeError.exception("TypeError", "id() takes exactly one argument") }
             let num: Int
-            switch args[0] {
+            switch (try args.arg(0)) {
             case .list(let o): num = ObjectIdentifier(o).hashValue
             case .dict(let o): num = ObjectIdentifier(o).hashValue
             case .set(let o): num = ObjectIdentifier(o).hashValue
             case .instance(let o): num = ObjectIdentifier(o).hashValue
             case .classObject(let o): num = ObjectIdentifier(o).hashValue
             case .function(let o): num = ObjectIdentifier(o).hashValue
-            default: num = args[0].repr().hashValue
+            default: num = (try args.arg(0)).repr().hashValue
             }
             return .int(PyBigInt(num))
         }
 
         reg("type") { rt, args, _ in
             guard args.count == 1 else { throw PyRuntimeError.exception("TypeError", "type() takes 1 argument") }
-            switch args[0] {
+            switch (try args.arg(0)) {
             case .instance(let inst): return .classObject(inst.pyClass)
             default:
-                if let cls = rt.builtins[args[0].typeName] { return cls }
-                return .classObject(PyClass(name: args[0].typeName))
+                if let cls = rt.builtins[(try args.arg(0)).typeName] { return cls }
+                return .classObject(PyClass(name: (try args.arg(0)).typeName))
             }
         }
 
         reg("isinstance") { rt, args, _ in
             guard args.count == 2 else { throw PyRuntimeError.exception("TypeError", "isinstance expected 2 arguments") }
-            return .bool(rt.checkIsInstance(args[0], classInfo: args[1]))
+            return .bool(rt.checkIsInstance((try args.arg(0)), classInfo: (try args.arg(1))))
         }
 
         reg("issubclass") { _, args, _ in
-            guard args.count == 2, case .classObject(let sub) = args[0] else {
+            guard args.count == 2, case .classObject(let sub) = (try args.arg(0)) else {
                 throw PyRuntimeError.exception("TypeError", "issubclass() arg 1 must be a class")
             }
             func matches(_ target: PyValue) -> Bool {
@@ -633,12 +638,12 @@ extension PythonRuntime {
                 if case .tuple(let t) = target { return t.contains(where: matches) }
                 return false
             }
-            return .bool(matches(args[1]))
+            return .bool(matches((try args.arg(1))))
         }
 
         reg("callable") { _, args, _ in
             guard args.count == 1 else { throw PyRuntimeError.exception("TypeError", "callable() takes exactly one argument") }
-            switch args[0] {
+            switch (try args.arg(0)) {
             case .function, .nativeFunction, .boundMethod, .classObject: return .bool(true)
             case .instance(let inst): return .bool(inst.pyClass.lookupAttribute("__call__") != nil)
             default: return .bool(false)
@@ -646,31 +651,31 @@ extension PythonRuntime {
         }
 
         reg("hasattr") { rt, args, _ in
-            guard args.count == 2, case .string(let name) = args[1] else {
+            guard args.count == 2, case .string(let name) = (try args.arg(1)) else {
                 throw PyRuntimeError.exception("TypeError", "hasattr(): attribute name must be string")
             }
-            return .bool((try? rt.getAttribute(args[0], name: name)) != nil)
+            return .bool((try? rt.getAttribute((try args.arg(0)), name: name)) != nil)
         }
 
         reg("getattr") { rt, args, _ in
-            guard args.count >= 2, case .string(let name) = args[1] else {
+            guard args.count >= 2, case .string(let name) = (try args.arg(1)) else {
                 throw PyRuntimeError.exception("TypeError", "getattr(): attribute name must be string")
             }
-            if let val = try? rt.getAttribute(args[0], name: name) { return val }
-            if args.count >= 3 { return args[2] }
-            throw PyRuntimeError.exception("AttributeError", "'\(args[0].typeName)' object has no attribute '\(name)'")
+            if let val = try? rt.getAttribute((try args.arg(0)), name: name) { return val }
+            if args.count >= 3 { return (try args.arg(2)) }
+            throw PyRuntimeError.exception("AttributeError", "'\((try args.arg(0)).typeName)' object has no attribute '\(name)'")
         }
 
         reg("setattr") { rt, args, _ in
-            guard args.count == 3, case .string(let name) = args[1] else {
+            guard args.count == 3, case .string(let name) = (try args.arg(1)) else {
                 throw PyRuntimeError.exception("TypeError", "setattr() takes 3 arguments")
             }
-            try rt.setAttribute(args[0], name: name, value: args[2])
+            try rt.setAttribute((try args.arg(0)), name: name, value: (try args.arg(2)))
             return .none
         }
 
         reg("delattr") { _, args, _ in
-            guard args.count == 2, case .string(let name) = args[1], case .instance(let inst) = args[0] else {
+            guard args.count == 2, case .string(let name) = (try args.arg(1)), case .instance(let inst) = (try args.arg(0)) else {
                 throw PyRuntimeError.exception("TypeError", "delattr() requires an instance and attribute name")
             }
             guard inst.attributes.removeValue(forKey: name) != nil else {
@@ -717,21 +722,21 @@ extension PythonRuntime {
 
         reg("staticmethod") { _, args, _ in
             guard args.count == 1 else { throw PyRuntimeError.exception("TypeError", "staticmethod expected 1 argument") }
-            return .staticMethod(PyStaticMethod(args[0]))
+            return .staticMethod(PyStaticMethod((try args.arg(0))))
         }
 
         reg("classmethod") { _, args, _ in
             guard args.count == 1 else { throw PyRuntimeError.exception("TypeError", "classmethod expected 1 argument") }
-            return .classMethod(PyClassMethod(args[0]))
+            return .classMethod(PyClassMethod((try args.arg(0))))
         }
 
         reg("property") { _, args, _ in
             guard let getter = args.first else { throw PyRuntimeError.exception("TypeError", "property expected getter") }
-            return .property(PyProperty(getter: getter, setter: args.count > 1 ? args[1] : nil))
+            return .property(PyProperty(getter: getter, setter: args.count > 1 ? (try args.arg(1)) : nil))
         }
 
         reg("super") { _, args, _ in
-            guard args.count == 2, case .classObject(let cls) = args[0], case .instance(let inst) = args[1] else {
+            guard args.count == 2, case .classObject(let cls) = (try args.arg(0)), case .instance(let inst) = (try args.arg(1)) else {
                 throw PyRuntimeError.exception("TypeError", "super() requires (Class, self) arguments")
             }
             return .superProxy(PySuper(startClass: cls, instance: inst))
@@ -806,7 +811,7 @@ extension PythonRuntime {
     private func minOrMax(args: [PyValue], kwargs: [String: PyValue], isMax: Bool) throws -> PyValue {
         let items: [PyValue]
         if args.count == 1 {
-            items = try collectIterable(args[0])
+            items = try collectIterable((try args.arg(0)))
         } else if args.count > 1 {
             items = args
         } else {
@@ -892,7 +897,7 @@ extension PythonRuntime {
         }
         case "split": return m { _, args, kwargs in
             let sepVal = args.first ?? kwargs["sep"]
-            let maxsplit = (args.count > 1 ? args[1] : kwargs["maxsplit"])?.asInt ?? -1
+            let maxsplit = (args.count > 1 ? (try args.arg(1)) : kwargs["maxsplit"])?.asInt ?? -1
             if sepVal == nil || { if case .none = sepVal! { return true }; return false }() {
                 return .list(PyList(Self.splitWhitespace(s, maxsplit: maxsplit).map { .string($0) }))
             }
@@ -913,7 +918,7 @@ extension PythonRuntime {
         }
         case "rsplit": return m { _, args, kwargs in
             let sepVal = args.first ?? kwargs["sep"]
-            let maxsplit = (args.count > 1 ? args[1] : kwargs["maxsplit"])?.asInt ?? -1
+            let maxsplit = (args.count > 1 ? (try args.arg(1)) : kwargs["maxsplit"])?.asInt ?? -1
             if sepVal == nil || { if case .none = sepVal! { return true }; return false }() {
                 let all = Self.splitWhitespace(s, maxsplit: -1)
                 if maxsplit < 0 || all.count <= maxsplit + 1 { return .list(PyList(all.map { .string($0) })) }
@@ -957,20 +962,42 @@ extension PythonRuntime {
         }
         case "join": return m { rt, args, _ in
             guard args.count == 1 else { throw PyRuntimeError.exception("TypeError", "join() takes exactly one argument") }
-            let items = try rt.collectIterable(args[0])
+            let items = try rt.collectIterable((try args.arg(0)))
             let strs = try items.map { item -> String in
                 guard case .string(let str) = item else { throw PyRuntimeError.exception("TypeError", "sequence item: expected str instance, \(item.typeName) found") }
                 return str
             }
+            let total = strs.reduce(s.utf8.count * max(0, strs.count - 1)) { $0 + $1.utf8.count }
+            guard total <= PythonRuntime.maxStringBytes else { throw PyRuntimeError.exception("MemoryError", "joined string too large") }
             return .string(strs.joined(separator: s))
         }
         case "replace": return m { _, args, _ in
-            guard args.count >= 2, case .string(let old) = args[0], case .string(let new) = args[1] else {
+            guard args.count >= 2, case .string(let old) = (try args.arg(0)), case .string(let new) = (try args.arg(1)) else {
                 throw PyRuntimeError.exception("TypeError", "replace() requires string arguments")
             }
-            let count = args.count > 2 ? (args[2].asInt ?? -1) : -1
+            var count = args.count > 2 ? ((try args.arg(2)).asInt ?? -1) : -1
+            if new.utf8.count > old.utf8.count {
+                // Bound the result size before building it: replacements can multiply length.
+                let maxHits = old.isEmpty ? s.count + 1 : s.utf8.count / old.utf8.count
+                let growth = new.utf8.count - old.utf8.count
+                let allowedHits = (PythonRuntime.maxStringBytes - s.utf8.count) / growth
+                var hits = count < 0 ? maxHits : min(count, maxHits)
+                if hits > allowedHits, !old.isEmpty {
+                    // The cheap upper bound is too high; count real occurrences (stopping early).
+                    hits = 0
+                    var rem = s[...]
+                    while hits <= allowedHits, count < 0 || hits < count, let r = rem.range(of: old) {
+                        hits += 1
+                        rem = rem[r.upperBound...]
+                    }
+                }
+                if hits > allowedHits {
+                    throw PyRuntimeError.exception("MemoryError", "replaced string too large")
+                }
+            }
             if count < 0 {
-                return .string(s.replacingOccurrences(of: old, with: new))
+                if !old.isEmpty { return .string(s.replacingOccurrences(of: old, with: new)) }
+                count = Int.max
             }
             if old.isEmpty {
                 var out = ""
@@ -999,8 +1026,8 @@ extension PythonRuntime {
                 throw PyRuntimeError.exception("TypeError", "must be str")
             }
             let chars = Array(s)
-            let start = max(0, min(chars.count, (args.count > 1 ? args[1].asInt : nil).map { $0 < 0 ? $0 + chars.count : $0 } ?? 0))
-            let end = max(0, min(chars.count, (args.count > 2 ? args[2].asInt : nil).map { $0 < 0 ? $0 + chars.count : $0 } ?? chars.count))
+            let start = max(0, min(chars.count, (args.count > 1 ? (try args.arg(1)).asInt : nil).map { $0 < 0 ? $0 + chars.count : $0 } ?? 0))
+            let end = max(0, min(chars.count, (args.count > 2 ? (try args.arg(2)).asInt : nil).map { $0 < 0 ? $0 + chars.count : $0 } ?? chars.count))
             let sliceStr = start <= end ? String(chars[start..<end]) : ""
             if let range = sliceStr.range(of: sub) {
                 let offset = sliceStr.distance(from: sliceStr.startIndex, to: range.lowerBound)
@@ -1098,17 +1125,20 @@ extension PythonRuntime {
         }
         case "ljust": return m { _, args, _ in
             guard let w = args.first?.asInt else { throw PyRuntimeError.exception("TypeError", "ljust() requires width") }
-            let fill = (args.count > 1 ? args[1].str().first : nil) ?? " "
+            guard w <= PythonRuntime.maxStringBytes else { throw PyRuntimeError.exception("MemoryError", "width too large") }
+            let fill = (args.count > 1 ? (try args.arg(1)).str().first : nil) ?? " "
             return .string(s.count >= w ? s : s + String(repeating: fill, count: w - s.count))
         }
         case "rjust": return m { _, args, _ in
             guard let w = args.first?.asInt else { throw PyRuntimeError.exception("TypeError", "rjust() requires width") }
-            let fill = (args.count > 1 ? args[1].str().first : nil) ?? " "
+            guard w <= PythonRuntime.maxStringBytes else { throw PyRuntimeError.exception("MemoryError", "width too large") }
+            let fill = (args.count > 1 ? (try args.arg(1)).str().first : nil) ?? " "
             return .string(s.count >= w ? s : String(repeating: fill, count: w - s.count) + s)
         }
         case "center": return m { _, args, _ in
             guard let w = args.first?.asInt else { throw PyRuntimeError.exception("TypeError", "center() requires width") }
-            let fill = (args.count > 1 ? args[1].str().first : nil) ?? " "
+            guard w <= PythonRuntime.maxStringBytes else { throw PyRuntimeError.exception("MemoryError", "width too large") }
+            let fill = (args.count > 1 ? (try args.arg(1)).str().first : nil) ?? " "
             guard s.count < w else { return .string(s) }
             let total = w - s.count
             let left = total / 2
@@ -1116,6 +1146,7 @@ extension PythonRuntime {
         }
         case "zfill": return m { _, args, _ in
             guard let w = args.first?.asInt else { throw PyRuntimeError.exception("TypeError", "zfill() requires width") }
+            guard w <= PythonRuntime.maxStringBytes else { throw PyRuntimeError.exception("MemoryError", "width too large") }
             guard s.count < w else { return .string(s) }
             let pad = String(repeating: "0", count: w - s.count)
             if s.hasPrefix("+") || s.hasPrefix("-") {
@@ -1196,33 +1227,33 @@ extension PythonRuntime {
         case "append": return m { rt, args, _ in
             guard args.count == 1 else { throw PyRuntimeError.exception("TypeError", "append() takes exactly one argument") }
             guard list.items.count < rt.maxCollectionSize else { throw PyRuntimeError.exception("MemoryError", "list size limit exceeded") }
-            list.items.append(args[0])
+            list.items.append((try args.arg(0)))
             return .none
         }
         case "extend": return m { rt, args, _ in
             guard args.count == 1 else { throw PyRuntimeError.exception("TypeError", "extend() takes exactly one argument") }
-            let extra = try rt.collectIterable(args[0])
+            let extra = try rt.collectIterable((try args.arg(0)))
             guard list.items.count + extra.count <= rt.maxCollectionSize else { throw PyRuntimeError.exception("MemoryError", "list size limit exceeded") }
             list.items.append(contentsOf: extra)
             return .none
         }
         case "insert": return m { _, args, _ in
-            guard args.count == 2, let raw = args[0].asInt else { throw PyRuntimeError.exception("TypeError", "insert() requires index and object") }
+            guard args.count == 2, let raw = (try args.arg(0)).asInt else { throw PyRuntimeError.exception("TypeError", "insert() requires index and object") }
             let idx = max(0, min(list.items.count, raw < 0 ? raw + list.items.count : raw))
-            list.items.insert(args[1], at: idx)
+            list.items.insert((try args.arg(1)), at: idx)
             return .none
         }
         case "pop": return m { _, args, _ in
             guard !list.items.isEmpty else { throw PyRuntimeError.exception("IndexError", "pop from empty list") }
             if args.isEmpty { return list.items.removeLast() }
-            guard let raw = args[0].asInt else { throw PyRuntimeError.exception("TypeError", "index must be int") }
+            guard let raw = (try args.arg(0)).asInt else { throw PyRuntimeError.exception("TypeError", "index must be int") }
             let idx = raw < 0 ? raw + list.items.count : raw
             guard idx >= 0 && idx < list.items.count else { throw PyRuntimeError.exception("IndexError", "pop index out of range") }
             return list.items.remove(at: idx)
         }
         case "remove": return m { rt, args, _ in
             guard args.count == 1 else { throw PyRuntimeError.exception("TypeError", "remove() takes exactly one argument") }
-            for (i, item) in list.items.enumerated() where try rt.valuesEqual(item, args[0]) {
+            for (i, item) in list.items.enumerated() where try rt.valuesEqual(item, (try args.arg(0))) {
                 list.items.remove(at: i)
                 return .none
             }
@@ -1234,15 +1265,17 @@ extension PythonRuntime {
         case "count": return m { rt, args, _ in
             guard args.count == 1 else { throw PyRuntimeError.exception("TypeError", "count() takes exactly one argument") }
             var c = 0
-            for item in list.items where try rt.valuesEqual(item, args[0]) { c += 1 }
+            for item in list.items where try rt.valuesEqual(item, (try args.arg(0))) { c += 1 }
             return .int(PyBigInt(c))
         }
         case "index": return m { rt, args, _ in
             guard let target = args.first else { throw PyRuntimeError.exception("TypeError", "index() takes at least 1 argument") }
-            let start = max(0, (args.count > 1 ? args[1].asInt : nil) ?? 0)
-            let stop = min(list.items.count, (args.count > 2 ? args[2].asInt : nil) ?? list.items.count)
-            for i in start..<stop where try rt.valuesEqual(list.items[i], target) {
-                return .int(PyBigInt(i))
+            let start = max(0, (args.count > 1 ? (try args.arg(1)).asInt : nil) ?? 0)
+            let stop = min(list.items.count, (args.count > 2 ? (try args.arg(2)).asInt : nil) ?? list.items.count)
+            if start < stop {
+                for i in start..<stop where try rt.valuesEqual(list.items[i], target) {
+                    return .int(PyBigInt(i))
+                }
             }
             throw PyRuntimeError.exception("ValueError", "\(target.repr()) is not in list")
         }
@@ -1263,7 +1296,7 @@ extension PythonRuntime {
         switch name {
         case "get": return m { _, args, _ in
             guard let k = args.first else { throw PyRuntimeError.exception("TypeError", "get expected at least 1 argument") }
-            return try dict.get(k) ?? (args.count > 1 ? args[1] : .none)
+            return try dict.get(k) ?? (args.count > 1 ? (try args.arg(1)) : .none)
         }
         case "keys": return m { _, _, _ in .list(PyList(dict.allEntries.map(\.key))) }
         case "values": return m { _, _, _ in .list(PyList(dict.allEntries.map(\.value))) }
@@ -1271,7 +1304,7 @@ extension PythonRuntime {
         case "pop": return m { _, args, _ in
             guard let k = args.first else { throw PyRuntimeError.exception("TypeError", "pop expected at least 1 argument") }
             if let v = try dict.remove(k) { return v }
-            if args.count > 1 { return args[1] }
+            if args.count > 1 { return (try args.arg(1)) }
             throw PyRuntimeError.exception("KeyError", k.repr())
         }
         case "popitem": return m { _, _, _ in
@@ -1281,7 +1314,7 @@ extension PythonRuntime {
         case "setdefault": return m { _, args, _ in
             guard let k = args.first else { throw PyRuntimeError.exception("TypeError", "setdefault expected at least 1 argument") }
             if let existing = try dict.get(k) { return existing }
-            let def = args.count > 1 ? args[1] : .none
+            let def = args.count > 1 ? (try args.arg(1)) : .none
             try dict.set(k, to: def)
             return def
         }
@@ -1313,16 +1346,16 @@ extension PythonRuntime {
         switch name {
         case "add" where !set.isFrozen: return m { _, args, _ in
             guard args.count == 1 else { throw PyRuntimeError.exception("TypeError", "add() takes exactly one argument") }
-            try set.add(args[0]); return .none
+            try set.add((try args.arg(0))); return .none
         }
         case "remove" where !set.isFrozen: return m { _, args, _ in
             guard args.count == 1 else { throw PyRuntimeError.exception("TypeError", "remove() takes exactly one argument") }
-            guard try set.remove(args[0]) else { throw PyRuntimeError.exception("KeyError", args[0].repr()) }
+            guard try set.remove((try args.arg(0))) else { throw PyRuntimeError.exception("KeyError", (try args.arg(0)).repr()) }
             return .none
         }
         case "discard" where !set.isFrozen: return m { _, args, _ in
             guard args.count == 1 else { throw PyRuntimeError.exception("TypeError", "discard() takes exactly one argument") }
-            _ = try set.remove(args[0]); return .none
+            _ = try set.remove((try args.arg(0))); return .none
         }
         case "pop" where !set.isFrozen: return m { _, _, _ in
             guard let v = set.pop() else { throw PyRuntimeError.exception("KeyError", "pop from an empty set") }
@@ -1356,7 +1389,7 @@ extension PythonRuntime {
         }
         case "symmetric_difference": return m { rt, args, _ in
             guard args.count == 1 else { throw PyRuntimeError.exception("TypeError", "symmetric_difference() takes exactly one argument") }
-            let other = try PySet(rt.collectIterable(args[0]))
+            let other = try PySet(rt.collectIterable((try args.arg(0))))
             let out = try PySet([], frozen: set.isFrozen)
             for e in set.elements where try !other.contains(e) { try out.add(e) }
             for e in other.elements where try !set.contains(e) { try out.add(e) }
@@ -1364,17 +1397,17 @@ extension PythonRuntime {
         }
         case "issubset": return m { rt, args, _ in
             guard args.count == 1 else { throw PyRuntimeError.exception("TypeError", "issubset() takes exactly one argument") }
-            let other = try PySet(rt.collectIterable(args[0]))
+            let other = try PySet(rt.collectIterable((try args.arg(0))))
             return .bool(try set.elements.allSatisfy { try other.contains($0) })
         }
         case "issuperset": return m { rt, args, _ in
             guard args.count == 1 else { throw PyRuntimeError.exception("TypeError", "issuperset() takes exactly one argument") }
-            let other = try rt.collectIterable(args[0])
+            let other = try rt.collectIterable((try args.arg(0)))
             return .bool(try other.allSatisfy { try set.contains($0) })
         }
         case "isdisjoint": return m { rt, args, _ in
             guard args.count == 1 else { throw PyRuntimeError.exception("TypeError", "isdisjoint() takes exactly one argument") }
-            let other = try rt.collectIterable(args[0])
+            let other = try rt.collectIterable((try args.arg(0)))
             return .bool(try other.allSatisfy { try !set.contains($0) })
         }
         default: return nil
@@ -1389,7 +1422,7 @@ extension PythonRuntime {
         case "count": return m { rt, args, _ in
             guard args.count == 1 else { throw PyRuntimeError.exception("TypeError", "count() takes exactly one argument") }
             var c = 0
-            for item in tuple where try rt.valuesEqual(item, args[0]) { c += 1 }
+            for item in tuple where try rt.valuesEqual(item, (try args.arg(0))) { c += 1 }
             return .int(PyBigInt(c))
         }
         case "index": return m { rt, args, _ in
@@ -1420,7 +1453,8 @@ extension PythonRuntime {
         case "bit_length": return m { _, _, _ in .int(PyBigInt(n.bitLength)) }
         case "to_bytes": return m { _, args, kwargs in
             let length = (args.first ?? kwargs["length"])?.asInt ?? 1
-            let byteorder = (args.count > 1 ? args[1] : kwargs["byteorder"])?.str() ?? "big"
+            guard length <= PythonRuntime.maxStringBytes else { throw PyRuntimeError.exception("OverflowError", "length too large") }
+            let byteorder = (args.count > 1 ? (try args.arg(1)) : kwargs["byteorder"])?.str() ?? "big"
             var tmp = n.magnitude
             var out = [UInt8](repeating: 0, count: max(0, length))
             for i in 0..<out.count {

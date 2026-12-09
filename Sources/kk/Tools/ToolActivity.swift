@@ -27,7 +27,9 @@ struct ToolActivity: Identifiable, Equatable, Sendable {
         let domain: String
     }
 
-    let id: String
+    /// Unique per activity (not the tool-call ID: some local servers reuse IDs like `call_0`
+    /// across rounds, which would collide in SwiftUI lists and status updates).
+    var id: String
     let kind: Kind
     let label: String
     let inputSummary: String

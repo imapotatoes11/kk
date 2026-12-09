@@ -33,6 +33,7 @@ enum WebRenderError: LocalizedError {
 @MainActor
 final class WebKitPageRenderer: WebPageRendering {
     private var dataStore: WKWebsiteDataStore?
+    private var blockingRules: WKContentRuleList?
     private var busy = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
 
@@ -44,7 +45,7 @@ final class WebKitPageRenderer: WebPageRendering {
         }
         await acquire()
         defer { release() }
-        let load = WebKitLoad(store: store())
+        let load = WebKitLoad(store: store(), rules: try await privateNetworkRules())
         defer { load.tearDown() }
         load.start(url)
         try await load.waitForReadableContent(timeout: timeout)
@@ -63,7 +64,7 @@ final class WebKitPageRenderer: WebPageRendering {
         guard let url = components.url else { throw WebToolError.emptyQuery }
         await acquire()
         defer { release() }
-        let load = WebKitLoad(store: store())
+        let load = WebKitLoad(store: store(), rules: try await privateNetworkRules())
         defer { load.tearDown() }
         load.start(url)
 
@@ -88,6 +89,7 @@ final class WebKitPageRenderer: WebPageRendering {
             try Task.checkCancellation()
             try await Task.sleep(for: .milliseconds(250))
             if let failure = load.failure, lastItems.isEmpty { throw WebRenderError.loadFailed(failure) }
+            if load.isUnresponsive { throw WebRenderError.loadFailed("page stopped responding") }
             guard let json = await load.evaluate(script),
                   let data = json.data(using: .utf8),
                   let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
@@ -118,6 +120,63 @@ final class WebKitPageRenderer: WebPageRendering {
         }
         if results.isEmpty, lastItems.isEmpty { throw WebRenderError.timedOut }
         return results
+    }
+
+    /// Content blocker that stops rendered pages from reaching loopback/private-network hosts
+    /// through subresources (img, script, iframe, fetch/XHR, WebSocket). Navigation policy only
+    /// sees frame navigations, so this closes the in-page SSRF path. Compiled once.
+    private func privateNetworkRules() async throws -> WKContentRuleList {
+        if let blockingRules { return blockingRules }
+        let list: WKContentRuleList = try await withCheckedThrowingContinuation { continuation in
+            WKContentRuleListStore.default().compileContentRuleList(
+                forIdentifier: "kk-block-private-network-v1",
+                encodedContentRuleList: Self.privateNetworkRuleJSON
+            ) { list, error in
+                if let list {
+                    continuation.resume(returning: list)
+                } else {
+                    continuation.resume(throwing: WebRenderError.loadFailed("content blocker unavailable: \(error?.localizedDescription ?? "unknown error")"))
+                }
+            }
+        }
+        blockingRules = list
+        return list
+    }
+
+    /// WebKit content-blocker filters (a regex subset without alternation, hence one rule per range).
+    nonisolated static let privateNetworkFilters: [String] = [
+        "^[a-z]+://[^/]*@",                       // userinfo tricks: http://x@127.0.0.1/
+        "^[a-z]+://localhost[:/.]",
+        "^[a-z]+://[^/]*\\.localhost[:/.]",
+        "^[a-z]+://[^/]*\\.local[:/.]",
+        "^[a-z]+://[^/]*\\.internal[:/.]",
+        "^[a-z]+://[^/]*\\.home\\.arpa[:/.]",
+        "^[a-z]+://\\[",                           // IPv6 literals
+        "^[a-z]+://0",                             // 0.0.0.0/8, octal and hex spellings
+        "^[a-z]+://[0-9]+[:/]",                    // single-number IPv4 (2130706433)
+        "^[a-z]+://[0-9]+\\.[0-9]+[:/]",            // shorthand 127.1
+        "^[a-z]+://[0-9]+\\.[0-9]+\\.[0-9]+[:/]",    // shorthand 10.0.1
+        "^[a-z]+://10\\.",
+        "^[a-z]+://127\\.",
+        "^[a-z]+://169\\.254\\.",
+        "^[a-z]+://192\\.168\\.",
+        "^[a-z]+://172\\.1[6-9]\\.",
+        "^[a-z]+://172\\.2[0-9]\\.",
+        "^[a-z]+://172\\.3[01]\\.",
+        "^[a-z]+://100\\.6[4-9]\\.",
+        "^[a-z]+://100\\.[7-9][0-9]\\.",
+        "^[a-z]+://100\\.1[01][0-9]\\.",
+        "^[a-z]+://100\\.12[0-7]\\.",
+        "^[a-z]+://22[4-9]\\.",
+        "^[a-z]+://2[3-5][0-9]\\.",
+    ]
+
+    nonisolated static var privateNetworkRuleJSON: String {
+        let rules = privateNetworkFilters.map { filter in
+            ["trigger": ["url-filter": filter], "action": ["type": "block"]]
+        }
+        let data = try! JSONSerialization.data(withJSONObject: rules)
+        return String(decoding: data, as: UTF8.self)
     }
 
     private func store() -> WKWebsiteDataStore {
@@ -151,10 +210,15 @@ private final class WebKitLoad: NSObject, WKNavigationDelegate {
     private(set) var mainFrameStatus: Int?
     private(set) var failure: String?
     private var finished = false
+    /// Set when a script evaluation never answers (hung page JS / stalled web process).
+    private(set) var isUnresponsive = false
 
-    init(store: WKWebsiteDataStore) {
+    static let evaluationTimeout: Duration = .seconds(2)
+
+    init(store: WKWebsiteDataStore, rules: WKContentRuleList) {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = store
+        configuration.userContentController.add(rules)
         configuration.mediaTypesRequiringUserActionForPlayback = .all
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
         configuration.suppressesIncrementalRendering = false
@@ -177,12 +241,27 @@ private final class WebKitLoad: NSObject, WKNavigationDelegate {
         webView.navigationDelegate = nil
     }
 
+    /// Runs `script` with a deadline: a page stuck in an infinite loop never answers
+    /// `evaluateJavaScript`, which would otherwise wedge the renderer for good.
     func evaluate(_ script: String) async -> String? {
-        await withCheckedContinuation { continuation in
+        guard !isUnresponsive else { return nil }
+        let gate = EvaluationGate()
+        let result: String? = await withCheckedContinuation { continuation in
+            gate.continuation = continuation
             webView.evaluateJavaScript(script) { result, _ in
-                continuation.resume(returning: result as? String)
+                gate.finish(result as? String)
+            }
+            Task { @MainActor in
+                try? await Task.sleep(for: Self.evaluationTimeout)
+                if gate.finish(nil) {
+                    self.isUnresponsive = true
+                }
             }
         }
+        if isUnresponsive {
+            webView.stopLoading()
+        }
+        return result
     }
 
     /// Waits until the page is past any JS challenge and its visible text has stopped changing.
@@ -200,6 +279,7 @@ private final class WebKitLoad: NSObject, WKNavigationDelegate {
             if let failure, !finished, Date().timeIntervalSince(start) > 1 {
                 throw WebRenderError.loadFailed(failure)
             }
+            if isUnresponsive { throw WebRenderError.loadFailed("page stopped responding") }
             guard let json = await evaluate(probe),
                   let data = json.data(using: .utf8),
                   let state = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
@@ -267,5 +347,20 @@ private final class WebKitLoad: NSObject, WKNavigationDelegate {
         // -999 = cancelled (redirect/challenge reloads); 102 = frame load interrupted by policy.
         if nsError.code == NSURLErrorCancelled || nsError.code == 102 { return }
         failure = nsError.localizedDescription
+    }
+}
+
+/// Resumes an evaluation continuation exactly once (script result or timeout, whichever first).
+@MainActor
+private final class EvaluationGate {
+    var continuation: CheckedContinuation<String?, Never>?
+
+    /// Returns true if this call resumed the continuation.
+    @discardableResult
+    func finish(_ value: String?) -> Bool {
+        guard let continuation else { return false }
+        self.continuation = nil
+        continuation.resume(returning: value)
+        return true
     }
 }

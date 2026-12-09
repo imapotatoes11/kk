@@ -10,24 +10,32 @@ struct PyRange: Equatable, Hashable, Sendable {
     let stop: Int
     let step: Int
 
+    /// Element count, computed in 128-bit arithmetic so extreme bounds cannot trap.
+    /// Saturates at `Int.max` (CPython raises OverflowError for such `len()` calls).
     var count: Int {
-        if step > 0 { return start < stop ? ((stop - start - 1) / step + 1) : 0 }
-        return start > stop ? ((start - stop - 1) / (-step) + 1) : 0
+        let (a, b, s) = (Int128(start), Int128(stop), Int128(step))
+        let n: Int128
+        if s > 0 { n = a < b ? (b - a - 1) / s + 1 : 0 }
+        else { n = a > b ? (a - b - 1) / (-s) + 1 : 0 }
+        return n > Int128(Int.max) ? Int.max : Int(n)
     }
 
     func contains(_ value: Int) -> Bool {
-        if step > 0 {
-            return value >= start && value < stop && (value - start) % step == 0
+        let (v, a, b, s) = (Int128(value), Int128(start), Int128(stop), Int128(step))
+        if s > 0 {
+            return v >= a && v < b && (v - a) % s == 0
         } else {
-            return value <= start && value > stop && (start - value) % (-step) == 0
+            return v <= a && v > b && (a - v) % (-s) == 0
         }
     }
 
     subscript(index: Int) -> Int? {
         let len = count
-        let normalized = index < 0 ? index + len : index
-        guard normalized >= 0 && normalized < len else { return nil }
-        return start + normalized * step
+        let normalized = index < 0 ? Int128(index) + Int128(len) : Int128(index)
+        guard normalized >= 0 && normalized < Int128(len) else { return nil }
+        let value = Int128(start) + normalized * Int128(step)
+        guard value >= Int128(Int.min), value <= Int128(Int.max) else { return nil }
+        return Int(value)
     }
 }
 
@@ -37,7 +45,9 @@ struct PySlice: Equatable, Sendable {
     let step: Int?
 
     func indices(length: Int) -> (start: Int, stop: Int, step: Int) {
-        let s = step ?? 1
+        // A step larger than the sequence selects at most one element, so clamping it is
+        // equivalent and keeps index arithmetic from overflowing.
+        let s = max(-(length + 1), min(length + 1, step ?? 1))
         if s > 0 {
             var lo = start ?? 0
             var hi = stop ?? length
@@ -61,6 +71,52 @@ struct PySlice: Equatable, Sendable {
 final class PyList {
     var items: [PyValue]
     init(_ items: [PyValue] = []) { self.items = items }
+    deinit { PyValueReleaser.release(&items) }
+}
+
+/// Frees nested Python values with an explicit worklist. Swift releases object graphs
+/// recursively, so dropping a deeply nested structure (a 100k-node linked list or an
+/// `a = [a]` chain) would otherwise overflow the stack and crash the app.
+///
+/// The outermost container deinit on a thread drains a per-thread queue; container deinits
+/// that run while it drains just hand their children to the queue instead of recursing.
+enum PyValueReleaser {
+    private final class Queue {
+        var pending: [PyValue] = []
+        var draining = false
+    }
+
+    private static let key: pthread_key_t = {
+        var key = pthread_key_t()
+        pthread_key_create(&key) { raw in
+            Unmanaged<AnyObject>.fromOpaque(raw).release()
+        }
+        return key
+    }()
+
+    private static func queue() -> Queue {
+        if let raw = pthread_getspecific(key) {
+            return Unmanaged<Queue>.fromOpaque(raw).takeUnretainedValue()
+        }
+        let queue = Queue()
+        pthread_setspecific(key, Unmanaged.passRetained(queue).toOpaque())
+        return queue
+    }
+
+    static func release(_ values: inout [PyValue]) {
+        guard !values.isEmpty else { return }
+        let queue = queue()
+        queue.pending.append(contentsOf: values)
+        values.removeAll()
+        guard !queue.draining else { return }
+        queue.draining = true
+        while !queue.pending.isEmpty {
+            // Dropping the value may run another container deinit, which only enqueues.
+            let value = queue.pending.removeLast()
+            _ = consume value
+        }
+        queue.draining = false
+    }
 }
 
 /// Insertion-ordered hash table matching Python 3.7+ `dict`.
@@ -71,6 +127,21 @@ final class PyDict {
     }
     private var entries: [Entry] = []
     private var indexByHash: [PyHashKey: Int] = [:]
+
+    deinit {
+        var values: [PyValue] = []
+        drainValues(into: &values)
+        PyValueReleaser.release(&values)
+    }
+
+    /// Moves every value out (for iterative release); leaves the dict empty.
+    func drainValues(into out: inout [PyValue]) {
+        guard !entries.isEmpty else { return }
+        out.reserveCapacity(out.count + entries.count)
+        for entry in entries { out.append(entry.value) }
+        entries.removeAll()
+        indexByHash.removeAll()
+    }
 
     init(_ pairs: [(PyValue, PyValue)] = []) {
         for (k, v) in pairs {
@@ -305,6 +376,13 @@ final class PyInstance {
     /// Native backing payload for stdlib classes (Counter, deque, datetime, Fraction, Match, etc.).
     var nativeData: Any?
 
+    deinit {
+        guard !attributes.isEmpty else { return }
+        var values = Array(attributes.values)
+        attributes.removeAll()
+        PyValueReleaser.release(&values)
+    }
+
     init(pyClass: PyClass, nativeData: Any? = nil) {
         self.pyClass = pyClass
         self.nativeData = nativeData
@@ -494,6 +572,14 @@ indirect enum PyValue {
     }
 
     func repr() -> String {
+        var active = Set<ObjectIdentifier>()
+        return repr(active: &active, depth: 0)
+    }
+
+    /// `active` holds the containers currently being formatted, so self-referencing
+    /// structures print as `[...]` / `{...}` like CPython instead of recursing forever.
+    private func repr(active: inout Set<ObjectIdentifier>, depth: Int) -> String {
+        if depth > 200 { return "..." }
         switch self {
         case .none: return "None"
         case .bool(let b): return b ? "True" : "False"
@@ -521,16 +607,32 @@ indirect enum PyValue {
                 }
             }
             return out + "'"
-        case .list(let l): return "[" + l.items.map { $0.repr() }.joined(separator: ", ") + "]"
+        case .list(let l):
+            let id = ObjectIdentifier(l)
+            guard active.insert(id).inserted else { return "[...]" }
+            defer { active.remove(id) }
+            var parts: [String] = []
+            for item in l.items { parts.append(item.repr(active: &active, depth: depth + 1)) }
+            return "[" + parts.joined(separator: ", ") + "]"
         case .tuple(let t):
-            if t.count == 1 { return "(\(t[0].repr()),)" }
-            return "(" + t.map { $0.repr() }.joined(separator: ", ") + ")"
+            var parts: [String] = []
+            for item in t { parts.append(item.repr(active: &active, depth: depth + 1)) }
+            if parts.count == 1 { return "(\(parts[0]),)" }
+            return "(" + parts.joined(separator: ", ") + ")"
         case .dict(let d):
-            let pairs = d.allEntries.map { "\($0.key.repr()): \($0.value.repr())" }
+            let id = ObjectIdentifier(d)
+            guard active.insert(id).inserted else { return "{...}" }
+            defer { active.remove(id) }
+            var pairs: [String] = []
+            for entry in d.allEntries {
+                pairs.append(entry.key.repr(active: &active, depth: depth + 1) + ": " + entry.value.repr(active: &active, depth: depth + 1))
+            }
             return "{" + pairs.joined(separator: ", ") + "}"
         case .set(let s):
             if s.count == 0 { return s.isFrozen ? "frozenset()" : "set()" }
-            let body = "{" + s.elements.map { $0.repr() }.joined(separator: ", ") + "}"
+            var parts: [String] = []
+            for item in s.elements { parts.append(item.repr(active: &active, depth: depth + 1)) }
+            let body = "{" + parts.joined(separator: ", ") + "}"
             return s.isFrozen ? "frozenset(\(body))" : body
         case .range(let r):
             return r.step == 1 ? "range(\(r.start), \(r.stop))" : "range(\(r.start), \(r.stop), \(r.step))"
@@ -707,6 +809,7 @@ enum PyFormat {
             widthStr.append(chars[i])
             i += 1
         }
+        guard widthStr.count <= 7 else { throw PyRuntimeError.exception("ValueError", "format width too large") }
         let width = Int(widthStr) ?? 0
 
         var grouping: Character? = nil
@@ -723,6 +826,7 @@ enum PyFormat {
                 pStr.append(chars[i])
                 i += 1
             }
+            guard pStr.count <= 4 else { throw PyRuntimeError.exception("ValueError", "format precision too large") }
             precision = Int(pStr) ?? 0
         }
 
@@ -837,5 +941,16 @@ enum PyFormat {
             count += 1
         }
         return String(out.reversed())
+    }
+}
+
+extension Array where Element == PyValue {
+    /// Positional argument access for native functions that throws a Python `TypeError`
+    /// instead of trapping when the caller passed too few arguments.
+    func arg(_ index: Int) throws -> PyValue {
+        guard index >= 0, index < count else {
+            throw PyRuntimeError.exception("TypeError", "missing required positional argument (expected at least \(index + 1), got \(count))")
+        }
+        return self[index]
     }
 }
