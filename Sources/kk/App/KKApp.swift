@@ -137,11 +137,17 @@ final class AppState: ObservableObject {
             // With the model's marks on screen, capture for a follow-up but don't put a drawing
             // canvas (or a frozen screen) over the very things the marks point at. The pencil
             // button switches to drawing.
-            self.prepareFollowUp(focusPopup: self.preferences.focusOnAnswerComplete, drawing: !self.screenMarks.isVisible)
+            let showDrawing = !self.screenMarks.isVisible && !self.preferences.hideAnnotationBarAfterSend
+            self.prepareFollowUp(focusPopup: self.preferences.focusOnAnswerComplete, drawing: showDrawing)
+        }
+        chat.onStartRevision = { [weak self] in
+            guard let self, self.preferences.hideAnnotationBarAfterSend,
+                  self.annotations.document.visibleAnnotations.isEmpty else { return }
+            self.annotations.end()
         }
         chat.onPickFiles = { [weak self] in self?.presentAttachmentPicker() }
         chat.onAnnotate = { [weak self] in
-            guard let self else { return }
+            guard let self, !self.chat.isStreaming, !self.chat.composerDisabled else { return }
             if self.annotations.canvasPanel != nil { self.annotations.focusDrawing() }
             else {
                 self.screenMarks.hide()
@@ -335,6 +341,9 @@ final class AppState: ObservableObject {
             annotations.begin(on: screen)
             annotations.focusesPopupOnCapture = focusPopup
             if settingsWindow?.isKeyWindow == true { annotations.suspend() }
+        }
+        if !annotations.isActive && focusPopup && settingsWindow?.isKeyWindow != true {
+            panelController.panel?.focusPrompt()
         }
         chat.beginCapture(for: screen, additionalScreens: Array(captureScreens.dropFirst()))
     }

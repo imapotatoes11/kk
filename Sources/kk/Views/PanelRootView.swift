@@ -235,8 +235,11 @@ struct PanelRootView: View {
                         .modifier(DraggableInsets(horizontal: 0, vertical: max(0, (max(24, promptHeight) - promptHeight) / 2)))
                     if preferences.showAttachButton { attachButton(height: 32) }
                     if chat.hasSubmitted && preferences.annotationsEnabled && !chat.isStreaming {
-                        Button { chat.onAnnotate?() } label: { Image(systemName: "pencil.tip").frame(width: 32, height: 32).contentShape(Rectangle()) }
-                           .buttonStyle(.plain).disabled(chat.currentPreviewData == nil).help("Annotate this screen").accessibilityLabel("Annotate this screen")
+                        PaletteButton("Annotate this screen", action: { chat.onAnnotate?() }) {
+                            Image(systemName: "pencil.tip").frame(width: 32, height: 32).contentShape(Rectangle())
+                        }
+                        .disabled(chat.currentPreviewData == nil || chat.composerDisabled)
+                        .help("Annotate this screen").accessibilityLabel("Annotate this screen")
                     }
                     if preferences.showPreviewButton && chat.currentPreviewData != nil {
                         screenChip.buttonStyle(.plain)

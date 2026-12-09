@@ -130,6 +130,10 @@ final class Preferences: ObservableObject {
     @Published var freezeScreen: Bool {
         didSet { defaults.set(freezeScreen, forKey: "freezeScreen") }
     }
+    /// Keep the annotation bar and drawing canvas hidden after sending a message until reopened.
+    @Published var hideAnnotationBarAfterSend: Bool {
+        didSet { defaults.set(hideAnnotationBarAfterSend, forKey: "hideAnnotationBarAfterSend") }
+    }
     @Published var annotationTool: AnnotationTool {
         didSet { defaults.set(annotationTool.rawValue, forKey: "annotationTool") }
     }
@@ -282,6 +286,7 @@ final class Preferences: ObservableObject {
         confirmDiscard = defaults.object(forKey: "confirmDiscard") as? Bool ?? true
         annotationsEnabled = defaults.object(forKey: "annotationsEnabled") as? Bool ?? true
         freezeScreen = defaults.object(forKey: "freezeScreen") as? Bool ?? true
+        hideAnnotationBarAfterSend = defaults.bool(forKey: "hideAnnotationBarAfterSend")
         annotationTool = AnnotationTool(rawValue: defaults.string(forKey: "annotationTool") ?? "") ?? .freehand
         annotationColor = AnnotationColor(rawValue: defaults.string(forKey: "annotationColor") ?? "") ?? .red
         let weight = defaults.integer(forKey: "annotationLineWidth")

@@ -89,6 +89,216 @@ final class PopupBehaviorTests: XCTestCase {
         let low = CGRect(x: -1200, y: 50, width: 680, height: 120)
         XCTAssertEqual(PalettePosition.popup.frame(in: visible, size: size, popup: low).minY, low.maxY + 12)
     }
+
+    @MainActor
+    func testEscapeDismissesSingleTurnPopupRegardlessOfFocusedView() async throws {
+        _ = NSApplication.shared
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [EscapeFixtureProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+
+        func makeSingleTurnApp() async throws -> (AppState, KKPanel) {
+            let prefs = Preferences(defaults: UserDefaults(suiteName: UUID().uuidString)!)
+            prefs.baseURL = "https://fixture.invalid/v1"
+            prefs.onboardingComplete = true
+            prefs.annotationsEnabled = false
+            let app = AppState(preferences: prefs, keychain: TestKeychain(), apiClient: OpenAICompatibleClient(session: session), captureService: ScreenCaptureService(permissionCheck: { false }))
+            app.togglePanel()
+            app.chat.prompt = "Explain this"
+            app.chat.submit()
+            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            while (app.chat.isStreaming || app.panelController.panel?.promptEditor == nil) && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            try await Task.sleep(for: .milliseconds(150))
+            let panel = try XCTUnwrap(app.panelController.panel)
+            panel.contentView?.layoutSubtreeIfNeeded()
+            return (app, panel)
+        }
+
+        func escapeEvent(for panel: KKPanel, modifiers: NSEvent.ModifierFlags = []) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
+                context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53))
+        }
+
+        // 1. Focus on panel itself (e.g. clicking non-text popup background/header)
+        do {
+            let (app, panel) = try await makeSingleTurnApp()
+            defer { app.dismissPanel() }
+            XCTAssertTrue(panel.makeFirstResponder(nil))
+            XCTAssertTrue(panel.firstResponder === panel)
+            panel.sendEvent(try escapeEvent(for: panel))
+            XCTAssertFalse(app.panelController.isVisible, "Escape with panel as firstResponder should close popup")
+        }
+
+        // 2. Modified Escape (⌘Escape, ⌥Escape, ⌃Escape, ⇧Escape) does not close popup
+        for modifier in [NSEvent.ModifierFlags.command, .option, .control, .shift] {
+            let (app, panel) = try await makeSingleTurnApp()
+            defer { app.dismissPanel() }
+            XCTAssertTrue(panel.makeFirstResponder(nil))
+            XCTAssertTrue(panel.firstResponder === panel)
+            panel.sendEvent(try escapeEvent(for: panel, modifiers: modifier))
+            XCTAssertTrue(app.panelController.isVisible, "Escape with modifier \(modifier.rawValue) should not dismiss popup")
+        }
+
+        // 3. Focus on a non-text focusable NSView inside KKPanel
+        do {
+            var dismissed = false
+            let panel = KKPanel(contentRect: NSRect(x: 0, y: 0, width: 300, height: 200),
+                styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            panel.isReleasedWhenClosed = false
+            panel.onEscape = { dismissed = true }
+            let container = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 200))
+            let focusable = FocusableTestView(frame: NSRect(x: 0, y: 0, width: 100, height: 40))
+            container.addSubview(focusable)
+            panel.contentView = container
+            panel.orderFrontRegardless()
+            defer { panel.close() }
+            XCTAssertTrue(panel.makeFirstResponder(focusable))
+            XCTAssertTrue(panel.firstResponder === focusable)
+            panel.sendEvent(try escapeEvent(for: panel))
+            XCTAssertTrue(dismissed, "Escape with a non-text view focused should bubble to KKPanel and close popup")
+        }
+
+        // 4. Focus on a non-editable NSTextView (e.g. selectable response text)
+        do {
+            var dismissed = false
+            let panel = KKPanel(contentRect: NSRect(x: 0, y: 0, width: 300, height: 200),
+                styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            panel.isReleasedWhenClosed = false
+            panel.onEscape = { dismissed = true }
+            let container = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 200))
+            let readOnlyText = NSTextView(frame: NSRect(x: 0, y: 0, width: 100, height: 24))
+            readOnlyText.isEditable = false
+            readOnlyText.isSelectable = true
+            readOnlyText.string = "Selectable answer text"
+            container.addSubview(readOnlyText)
+            panel.contentView = container
+            panel.orderFrontRegardless()
+            defer { panel.close() }
+            XCTAssertTrue(panel.makeFirstResponder(readOnlyText))
+            XCTAssertTrue(panel.firstResponder === readOnlyText)
+            panel.sendEvent(try escapeEvent(for: panel))
+            XCTAssertTrue(dismissed, "Escape with a non-editable selectable text view focused should close popup")
+        }
+
+        // 5. Escape cancels inline prompt editing without closing popup even when panel has focus
+        do {
+            let (app, panel) = try await makeSingleTurnApp()
+            defer { app.dismissPanel() }
+            let responseID = try XCTUnwrap(app.chat.messages.last(where: { $0.role == .assistant })?.id)
+            app.chat.beginEditing(responseID: responseID)
+            XCTAssertNotNil(app.chat.editingMessageID)
+            XCTAssertTrue(panel.makeFirstResponder(nil))
+            XCTAssertTrue(panel.firstResponder === panel)
+            panel.sendEvent(try escapeEvent(for: panel))
+            XCTAssertNil(app.chat.editingMessageID, "Escape should cancel inline editing")
+            XCTAssertTrue(app.panelController.isVisible, "Cancelling inline edit should keep popup open")
+        }
+
+        // 6. Escape closes screen preview popover without closing popup when panel has focus
+        do {
+            let (app, panel) = try await makeSingleTurnApp()
+            defer { app.dismissPanel() }
+            app.chat.isPreviewPresented = true
+            XCTAssertTrue(panel.makeFirstResponder(nil))
+            XCTAssertTrue(panel.firstResponder === panel)
+            panel.sendEvent(try escapeEvent(for: panel))
+            XCTAssertFalse(app.chat.isPreviewPresented, "Escape should close screen preview")
+            XCTAssertTrue(app.panelController.isVisible, "Closing preview should keep popup open")
+        }
+
+        // 7. Escape on multi-turn chat respects confirmDismissChat when panel has focus
+        do {
+            let (app, panel) = try await makeSingleTurnApp()
+            defer { app.dismissPanel() }
+            app.preferences.confirmDismissChat = true
+            app.chat.prompt = "Follow up"
+            app.chat.submit()
+            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            while (app.chat.isStreaming || !app.chat.isMultiTurn) && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            var confirmations = 0
+            app.confirmChatDismissal = { confirmations += 1; return false }
+            XCTAssertTrue(panel.makeFirstResponder(nil))
+            XCTAssertTrue(panel.firstResponder === panel)
+            panel.sendEvent(try escapeEvent(for: panel))
+            XCTAssertEqual(confirmations, 1)
+            XCTAssertTrue(app.panelController.isVisible, "Declining multi-turn confirmation should keep popup open")
+            app.confirmChatDismissal = { confirmations += 1; return true }
+            panel.sendEvent(try escapeEvent(for: panel))
+            XCTAssertEqual(confirmations, 2)
+            XCTAssertFalse(app.panelController.isVisible, "Confirming multi-turn dismissal should close popup")
+        }
+
+        // 8. Focus on prompt bar with marked text should NOT dismiss popup
+        do {
+            let (app, panel) = try await makeSingleTurnApp()
+            defer { app.dismissPanel() }
+            let editor = try XCTUnwrap(panel.promptEditor)
+            XCTAssertTrue(panel.makeFirstResponder(editor))
+            XCTAssertTrue(panel.firstResponder === editor)
+            editor.setMarkedText("nihao", selectedRange: NSRange(location: 5, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+            XCTAssertTrue(editor.hasMarkedText())
+            panel.sendEvent(try escapeEvent(for: panel))
+            XCTAssertTrue(app.panelController.isVisible, "Escape should not dismiss while composing marked text")
+        }
+
+        // 9. Focus on prompt bar without marked text still dismisses popup
+        do {
+            let (app, panel) = try await makeSingleTurnApp()
+            defer { app.dismissPanel() }
+            let editor = try XCTUnwrap(panel.promptEditor)
+            XCTAssertTrue(panel.makeFirstResponder(editor))
+            XCTAssertTrue(panel.firstResponder === editor)
+            panel.sendEvent(try escapeEvent(for: panel))
+            XCTAssertFalse(app.panelController.isVisible, "Escape in prompt editor should close popup")
+        }
+
+        // 10. Focus on interactive widget web view still returns focus to prompt rather than closing
+        do {
+            var dismissed = false
+            let panel = KKPanel(contentRect: NSRect(x: 0, y: 0, width: 300, height: 200),
+                styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            panel.isReleasedWhenClosed = false
+            panel.onEscape = { dismissed = true }
+            let container = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 200))
+            let editor = PromptTextView(frame: NSRect(x: 0, y: 0, width: 200, height: 24))
+            editor.isEditable = true
+            let widget = WidgetWebView(frame: NSRect(x: 0, y: 30, width: 100, height: 100))
+            container.addSubview(editor)
+            container.addSubview(widget)
+            panel.contentView = container
+            panel.promptEditor = editor
+            panel.orderFrontRegardless()
+            defer { panel.close() }
+            XCTAssertTrue(panel.makeFirstResponder(widget))
+            XCTAssertTrue(panel.firstResponder === widget)
+            panel.sendEvent(try escapeEvent(for: panel))
+            XCTAssertFalse(dismissed, "Escape in a widget should focus the prompt instead of closing kk")
+            XCTAssertTrue(panel.firstResponder === editor)
+        }
+    }
+}
+
+private final class FocusableTestView: NSView {
+    override var acceptsFirstResponder: Bool { true }
+}
+
+private final class EscapeFixtureProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"Single-turn answer.\"}}]}\n\ndata: [DONE]\n\n"
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "text/event-stream"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
 }
 
 final class ManualResizeMinimumTests: XCTestCase {

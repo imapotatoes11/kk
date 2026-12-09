@@ -12,7 +12,7 @@ With **Settings → Annotations → Freeze screen** enabled, kk holds a snapshot
 
 **Settings → General → Capture flash** offers Off (default), Low (25% opacity), and Full. The captured display flashes briefly after a successful desktop screenshot. Placement scans and failed capture attempts do not flash. Reduce Motion lowers the flash intensity.
 
-Each completed answer starts a new annotation session for the next question. Follow-ups can refer to a different screen; previous turns retain their original attachments. Retry reuses the failed question's images. A capture failure preserves your draft and marks rather than sending a partial set of displays.
+Each completed answer starts a new annotation session for the next question unless **Settings → Annotations → Hide annotation bar after sending** is enabled (or the model's screen marks are visible), in which case click the pencil button in the chat to reopen annotations. Follow-ups can refer to a different screen; previous turns retain their original attachments. Retry reuses the failed question's images. A capture failure preserves your draft and marks rather than sending a partial set of displays.
 
 ## Attachments
 

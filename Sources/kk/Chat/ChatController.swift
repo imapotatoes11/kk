@@ -27,6 +27,7 @@ final class ChatController: ObservableObject {
     var onRemoveScreen: (() -> Bool)?
     var onAnnotate: (() -> Void)?
     var onSubmit: (() -> Void)?
+    var onStartRevision: (() -> Void)?
     var onPrepareFollowUp: (() -> Void)?
     var preparePreview: ((Data) -> Data)?
     @Published private var annotatedPreviewData: Data?
@@ -641,6 +642,7 @@ final class ChatController: ObservableObject {
         equationRepairs.reset()
         widgetRepairs.reset()
         screenAnnotations.hide()
+        onStartRevision?()
         cancelEditing()
         failedRevision = nil
         let id = UUID()

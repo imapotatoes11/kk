@@ -212,9 +212,12 @@ final class PromptTextView: NSTextView {
     }
 
     override func doCommand(by selector: Selector) {
-        if selector == #selector(cancelOperation(_:)), !hasMarkedText(), let onCancel {
-            onCancel()
-            return
+        if selector == #selector(cancelOperation(_:)) {
+            if hasMarkedText() { return }
+            if let onCancel {
+                onCancel()
+                return
+            }
         }
         let newlineSelectors: Set<Selector> = [
             #selector(insertNewline(_:)),

@@ -8,8 +8,10 @@ struct AnnotationsSettingsView: View {
                 Toggle("Annotate screen on activation", isOn: $preferences.annotationsEnabled)
                 Toggle("Freeze screen while annotating", isOn: $preferences.freezeScreen)
                     .disabled(!preferences.annotationsEnabled)
+                Toggle("Hide annotation bar after sending", isOn: $preferences.hideAnnotationBarAfterSend)
+                    .disabled(!preferences.annotationsEnabled)
             } header: { Text("Screen annotations") } footer: {
-                Text("Freeze holds the screen captured when kk opens. Turn it off to draw over the live desktop and capture it when you send. Changes apply the next time you open kk.")
+                Text("Freeze holds the screen captured when kk opens. Turn it off to draw over the live desktop and capture it when you send. Hiding after sending keeps the annotation bar closed for follow-ups until you click the annotation button. Changes to freeze apply the next time you open kk.")
             }
             Section {
                 Picker("Default tool", selection: $preferences.annotationTool) {

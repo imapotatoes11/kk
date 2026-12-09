@@ -17,6 +17,10 @@ final class KKPanel: NSPanel {
 
     override func sendEvent(_ event: NSEvent) {
         if event.type == .keyDown, onExpandShortcut?(event) == true { return }
+        if event.type == .keyDown, event.keyCode == 53,
+           !event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty {
+            return
+        }
         super.sendEvent(event)
     }
 
@@ -50,6 +54,16 @@ final class KKPanel: NSPanel {
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53 {
+            if event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty {
+                cancelOperation(nil)
+            }
+            return
+        }
+        super.keyDown(with: event)
+    }
 
     override func cancelOperation(_ sender: Any?) {
         onEscape?()

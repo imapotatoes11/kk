@@ -149,6 +149,140 @@ final class FollowUpTests: XCTestCase {
     }
 
     @MainActor
+    func testHideAnnotationBarAfterSendKeepsBarHiddenUntilReopened() async throws {
+        _ = NSApplication.shared
+        let suite = "kk-hide-bar-" + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let prefs = Preferences(defaults: defaults)
+        XCTAssertFalse(prefs.hideAnnotationBarAfterSend, "Default keeps follow-up annotation bar visible")
+        prefs.hideAnnotationBarAfterSend = true
+        XCTAssertTrue(Preferences(defaults: defaults).hideAnnotationBarAfterSend, "Setting persists across launches")
+
+        prefs.baseURL = "https://fixture.invalid/v1"
+        prefs.onboardingComplete = true
+        prefs.annotationsEnabled = true
+        prefs.focusOnAnswerComplete = true
+        let image = try XCTUnwrap(CGContext(data: nil, width: 100, height: 100, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)?.makeImage())
+        let baseData = try ImageProcessor.jpegData(from: image)
+        let captureCounter = CaptureCounter()
+        let session = fixtureSession()
+        defer { session.invalidateAndCancel() }
+        let app = AppState(
+            preferences: prefs,
+            keychain: TestKeychain(),
+            apiClient: OpenAICompatibleClient(session: session),
+            captureService: ScreenCaptureService(permissionCheck: { true }, captureAttempt: { _ in
+                let index = await captureCounter.next()
+                var data = baseData
+                data.append(UInt8(index & 0xFF))
+                return ScreenSnapshot(image: image, data: data)
+            })
+        )
+        app.togglePanel()
+        defer { app.dismissPanel() }
+
+        func isReadyScreen(_ chat: ChatController) -> Bool {
+            if case .ready = chat.screenContextState { return true }
+            return false
+        }
+        func completedAnswers(_ chat: ChatController) -> Int {
+            chat.messages.filter { $0.role == .assistant && $0.isComplete }.count
+        }
+
+        // Initial open shows the annotation bar and canvas.
+        try await waitUntil { app.annotations.toolbarPanel?.isVisible == true && app.annotations.canvasPanel != nil && isReadyScreen(app.chat) }
+        let initialPreview = try XCTUnwrap(app.chat.currentPreviewData)
+        let panel = try XCTUnwrap(app.panelController.panel)
+
+        // Move focus off the prompt right when each answer finishes (before onPrepareFollowUp runs)
+        // so we directly test whether onPrepareFollowUp refocuses based on focusOnAnswerComplete.
+        let originalPrepareFollowUp = app.chat.onPrepareFollowUp
+        app.chat.onPrepareFollowUp = {
+            if app.settingsWindow?.isKeyWindow != true {
+                panel.makeFirstResponder(nil)
+            }
+            originalPrepareFollowUp?()
+        }
+        app.chat.prompt = "first question"
+        app.chat.submit()
+        try await waitUntil {
+            completedAnswers(app.chat) == 1 && !app.chat.isStreaming && isReadyScreen(app.chat) && app.chat.currentPreviewData != initialPreview
+        }
+        XCTAssertFalse(app.annotations.isActive, "Annotation session should stay inactive after sending")
+        XCTAssertNil(app.annotations.toolbarPanel, "Annotation bar should stay hidden after sending")
+        XCTAssertNil(app.annotations.canvasPanel, "Drawing canvas should stay hidden after sending")
+        let editor = try XCTUnwrap(panel.promptEditor)
+        XCTAssertTrue(panel.firstResponder === editor, "focusOnAnswerComplete should still refocus the prompt when the bar stays hidden")
+
+        // The pencil button in the composer must be visible and enabled; pressing it reopens the annotation bar.
+        func findPencilButton() -> NSButton? {
+            guard let contentView = panel.contentView else { return nil }
+            contentView.layoutSubtreeIfNeeded()
+            func views(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(views) }
+            return views(contentView).compactMap { $0 as? NSButton }.first { $0.accessibilityLabel() == "Annotate this screen" }
+        }
+        try await waitUntil { findPencilButton()?.isEnabled == true }
+        let pencil = try XCTUnwrap(findPencilButton(), "Pencil button should be present after sending")
+        XCTAssertTrue(pencil.isEnabled, "Pencil button should be enabled when follow-up capture is ready")
+        pencil.performClick(nil)
+        try await waitUntil { app.annotations.toolbarPanel?.isVisible == true && app.annotations.canvasPanel != nil && isReadyScreen(app.chat) }
+        XCTAssertTrue(app.annotations.isActive)
+
+        // Retrying a completed answer hides an empty reopened annotation bar.
+        let firstAnswerID = try XCTUnwrap(app.chat.messages.last(where: { $0.role == .assistant })?.id)
+        app.chat.retry(responseID: firstAnswerID)
+        try await waitUntil { !app.chat.isStreaming && !app.chat.isRevising }
+        XCTAssertFalse(app.annotations.isActive, "Revision send should hide an empty reopened annotation bar")
+        XCTAssertNil(app.annotations.toolbarPanel)
+
+        // Reopen again, then send a follow-up — bar hides again and focusOnAnswerComplete=false leaves focus alone.
+        app.chat.onAnnotate?()
+        try await waitUntil { app.annotations.toolbarPanel?.isVisible == true && app.annotations.canvasPanel != nil && isReadyScreen(app.chat) }
+        let beforeSecondSend = try XCTUnwrap(app.chat.currentPreviewData)
+        prefs.focusOnAnswerComplete = false
+        app.chat.prompt = "follow-up question"
+        app.chat.submit()
+        try await waitUntil {
+            completedAnswers(app.chat) == 2 && !app.chat.isStreaming && isReadyScreen(app.chat) && app.chat.currentPreviewData != beforeSecondSend
+        }
+        XCTAssertFalse(app.annotations.isActive)
+        XCTAssertNil(app.annotations.toolbarPanel)
+        XCTAssertNil(app.annotations.canvasPanel)
+        XCTAssertFalse(panel.firstResponder === editor, "Turning off focusOnAnswerComplete should not steal focus")
+
+        // With Settings key, focusOnAnswerComplete=true must not steal focus from Settings.
+        prefs.focusOnAnswerComplete = true
+        app.openSettings()
+        defer { app.settingsWindow?.close() }
+        let settingsWindow = try XCTUnwrap(app.settingsWindow)
+        settingsWindow.makeKeyAndOrderFront(nil)
+        let beforeSettingsSend = try XCTUnwrap(app.chat.currentPreviewData)
+        app.chat.prompt = "while settings key"
+        app.chat.submit()
+        try await waitUntil {
+            completedAnswers(app.chat) == 3 && !app.chat.isStreaming && isReadyScreen(app.chat) && app.chat.currentPreviewData != beforeSettingsSend
+        }
+        XCTAssertTrue(settingsWindow.isKeyWindow, "Hidden-bar follow-up must not steal key focus from Settings")
+        settingsWindow.close()
+
+        // onAnnotate must be ignored while preparing a screen capture for submission.
+        let beforeBlocked = await captureCounter.value
+        app.chat.prepareScreen = { data in
+            try await Task.sleep(for: .milliseconds(150))
+            return data
+        }
+        app.chat.prompt = "fourth question"
+        app.chat.submit()
+        XCTAssertTrue(app.chat.isPreparingScreen)
+        app.chat.onAnnotate?()
+        XCTAssertFalse(app.annotations.isActive, "Pencil action must not start a capture while submit is preparing")
+        let afterBlocked = await captureCounter.value
+        XCTAssertEqual(afterBlocked, beforeBlocked)
+        try await waitUntil { completedAnswers(app.chat) == 4 && !app.chat.isStreaming && isReadyScreen(app.chat) }
+    }
+
+    @MainActor
     func testWidthsPersistenceDefaultsBoundsAndContentSizing() async throws {
         _ = NSApplication.shared
         let defaults = UserDefaults(suiteName: UUID().uuidString)!
@@ -274,6 +408,14 @@ private final class FixtureClipboard: ClipboardWriting {
     var text: String?
     var succeeds = true
     func write(_ text: String) -> Bool { if succeeds { self.text = text }; return succeeds }
+}
+
+private actor CaptureCounter {
+    private(set) var value = 0
+    func next() -> Int {
+        value += 1
+        return value
+    }
 }
 
 private final class FollowUpProtocol: URLProtocol, @unchecked Sendable {
