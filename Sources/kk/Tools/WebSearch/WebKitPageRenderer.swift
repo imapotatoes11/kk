@@ -129,7 +129,7 @@ final class WebKitPageRenderer: WebPageRendering {
         if let blockingRules { return blockingRules }
         let list: WKContentRuleList = try await withCheckedThrowingContinuation { continuation in
             WKContentRuleListStore.default().compileContentRuleList(
-                forIdentifier: "kk-block-private-network-v1",
+                forIdentifier: "kk-block-private-network-v2",
                 encodedContentRuleList: Self.privateNetworkRuleJSON
             ) { list, error in
                 if let list {
@@ -146,29 +146,32 @@ final class WebKitPageRenderer: WebPageRendering {
     /// WebKit content-blocker filters (a regex subset without alternation, hence one rule per range).
     nonisolated static let privateNetworkFilters: [String] = [
         "^[a-z]+://[^/]*@",                       // userinfo tricks: http://x@127.0.0.1/
-        "^[a-z]+://localhost[:/.]",
-        "^[a-z]+://[^/]*\\.localhost[:/.]",
-        "^[a-z]+://[^/]*\\.local[:/.]",
-        "^[a-z]+://[^/]*\\.internal[:/.]",
-        "^[a-z]+://[^/]*\\.home\\.arpa[:/.]",
+        "^[a-z]+://localhost\\.?[:/]",
+        "^[a-z]+://[^/]*\\.localhost\\.?[:/]",
+        "^[a-z]+://[^/]*\\.local\\.?[:/]",
+        "^[a-z]+://[^/]*\\.internal\\.?[:/]",
+        "^[a-z]+://[^/]*\\.lan\\.?[:/]",
+        "^[a-z]+://[^/]*\\.home\\.arpa\\.?[:/]",
         "^[a-z]+://\\[",                           // IPv6 literals
-        "^[a-z]+://0",                             // 0.0.0.0/8, octal and hex spellings
-        "^[a-z]+://[0-9]+[:/]",                    // single-number IPv4 (2130706433)
-        "^[a-z]+://[0-9]+\\.[0-9]+[:/]",            // shorthand 127.1
-        "^[a-z]+://[0-9]+\\.[0-9]+\\.[0-9]+[:/]",    // shorthand 10.0.1
-        "^[a-z]+://10\\.",
-        "^[a-z]+://127\\.",
-        "^[a-z]+://169\\.254\\.",
-        "^[a-z]+://192\\.168\\.",
-        "^[a-z]+://172\\.1[6-9]\\.",
-        "^[a-z]+://172\\.2[0-9]\\.",
-        "^[a-z]+://172\\.3[01]\\.",
-        "^[a-z]+://100\\.6[4-9]\\.",
-        "^[a-z]+://100\\.[7-9][0-9]\\.",
-        "^[a-z]+://100\\.1[01][0-9]\\.",
-        "^[a-z]+://100\\.12[0-7]\\.",
-        "^[a-z]+://22[4-9]\\.",
-        "^[a-z]+://2[3-5][0-9]\\.",
+        // WebKit canonicalizes hex/octal/integer IPv4 hosts to dotted quads before matching.
+        "^[a-z]+://[0-9]+[:/]",                       // all-numeric hosts (2130706433, 127.1, 10.0.1)
+        "^[a-z]+://[0-9]+\\.[0-9]+[:/]",
+        "^[a-z]+://[0-9]+\\.[0-9]+\\.[0-9]+[:/]",
+        // Dotted-quad only, so hostnames like 0.gravatar.com or 10.example.com still load.
+        "^[a-z]+://0\\.[0-9]+\\.[0-9]+\\.[0-9]+[:/]",  // 0.0.0.0/8
+        "^[a-z]+://10\\.[0-9]+\\.[0-9]+\\.[0-9]+[:/]",
+        "^[a-z]+://127\\.[0-9]+\\.[0-9]+\\.[0-9]+[:/]",
+        "^[a-z]+://169\\.254\\.[0-9]+\\.[0-9]+[:/]",
+        "^[a-z]+://192\\.168\\.[0-9]+\\.[0-9]+[:/]",
+        "^[a-z]+://172\\.1[6-9]\\.[0-9]+\\.[0-9]+[:/]",
+        "^[a-z]+://172\\.2[0-9]\\.[0-9]+\\.[0-9]+[:/]",
+        "^[a-z]+://172\\.3[01]\\.[0-9]+\\.[0-9]+[:/]",
+        "^[a-z]+://100\\.6[4-9]\\.[0-9]+\\.[0-9]+[:/]",  // CGNAT 100.64.0.0/10
+        "^[a-z]+://100\\.[7-9][0-9]\\.[0-9]+\\.[0-9]+[:/]",
+        "^[a-z]+://100\\.1[01][0-9]\\.[0-9]+\\.[0-9]+[:/]",
+        "^[a-z]+://100\\.12[0-7]\\.[0-9]+\\.[0-9]+[:/]",
+        "^[a-z]+://22[4-9]\\.[0-9]+\\.[0-9]+\\.[0-9]+[:/]",  // multicast / reserved
+        "^[a-z]+://2[3-5][0-9]\\.[0-9]+\\.[0-9]+\\.[0-9]+[:/]",
     ]
 
     nonisolated static var privateNetworkRuleJSON: String {
@@ -315,7 +318,16 @@ private final class WebKitLoad: NSObject, WKNavigationDelegate {
         }
         switch scheme {
         case "http", "https":
-            decisionHandler(WebSearchService.validatePublicURL(url) == nil ? .allow : .cancel)
+            guard WebSearchService.validatePublicURL(url) == nil else {
+                decisionHandler(.cancel)
+                return
+            }
+            // Frame navigations (redirects, meta refresh, iframes) also get a DNS check, so a
+            // public page can't send the renderer to a name that resolves to a private address.
+            Task { @MainActor in
+                let violation = await WebSearchService.publicURLViolation(url)
+                decisionHandler(violation == nil ? .allow : .cancel)
+            }
         case "about", "data", "blob":
             decisionHandler(.allow)
         default:

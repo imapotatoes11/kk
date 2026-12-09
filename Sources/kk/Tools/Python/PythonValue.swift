@@ -138,7 +138,10 @@ final class PyDict {
     func drainValues(into out: inout [PyValue]) {
         guard !entries.isEmpty else { return }
         out.reserveCapacity(out.count + entries.count)
-        for entry in entries { out.append(entry.value) }
+        for entry in entries {
+            out.append(entry.key)
+            out.append(entry.value)
+        }
         entries.removeAll()
         indexByHash.removeAll()
     }
@@ -573,13 +576,17 @@ indirect enum PyValue {
 
     func repr() -> String {
         var active = Set<ObjectIdentifier>()
-        return repr(active: &active, depth: 0)
+        var budget = 1_000_000
+        return repr(active: &active, depth: 0, budget: &budget)
     }
 
     /// `active` holds the containers currently being formatted, so self-referencing
     /// structures print as `[...]` / `{...}` like CPython instead of recursing forever.
-    private func repr(active: inout Set<ObjectIdentifier>, depth: Int) -> String {
-        if depth > 200 { return "..." }
+    /// `budget` bounds total nodes visited, so shared sub-structures (a DAG like
+    /// `a = [a, a]` repeated) can't expand exponentially.
+    private func repr(active: inout Set<ObjectIdentifier>, depth: Int, budget: inout Int) -> String {
+        budget -= 1
+        if depth > 200 || budget < 0 { return "..." }
         switch self {
         case .none: return "None"
         case .bool(let b): return b ? "True" : "False"
@@ -612,11 +619,11 @@ indirect enum PyValue {
             guard active.insert(id).inserted else { return "[...]" }
             defer { active.remove(id) }
             var parts: [String] = []
-            for item in l.items { parts.append(item.repr(active: &active, depth: depth + 1)) }
+            for item in l.items { parts.append(item.repr(active: &active, depth: depth + 1, budget: &budget)) }
             return "[" + parts.joined(separator: ", ") + "]"
         case .tuple(let t):
             var parts: [String] = []
-            for item in t { parts.append(item.repr(active: &active, depth: depth + 1)) }
+            for item in t { parts.append(item.repr(active: &active, depth: depth + 1, budget: &budget)) }
             if parts.count == 1 { return "(\(parts[0]),)" }
             return "(" + parts.joined(separator: ", ") + ")"
         case .dict(let d):
@@ -625,13 +632,13 @@ indirect enum PyValue {
             defer { active.remove(id) }
             var pairs: [String] = []
             for entry in d.allEntries {
-                pairs.append(entry.key.repr(active: &active, depth: depth + 1) + ": " + entry.value.repr(active: &active, depth: depth + 1))
+                pairs.append(entry.key.repr(active: &active, depth: depth + 1, budget: &budget) + ": " + entry.value.repr(active: &active, depth: depth + 1, budget: &budget))
             }
             return "{" + pairs.joined(separator: ", ") + "}"
         case .set(let s):
             if s.count == 0 { return s.isFrozen ? "frozenset()" : "set()" }
             var parts: [String] = []
-            for item in s.elements { parts.append(item.repr(active: &active, depth: depth + 1)) }
+            for item in s.elements { parts.append(item.repr(active: &active, depth: depth + 1, budget: &budget)) }
             let body = "{" + parts.joined(separator: ", ") + "}"
             return s.isFrozen ? "frozenset(\(body))" : body
         case .range(let r):
@@ -915,6 +922,9 @@ enum PyFormat {
             return signPrefix + basePrefix + body
         }
         let padCount = width - fullLen
+        guard padCount <= PythonRuntime.maxStringBytes / max(1, String(fill).utf8.count) else {
+            throw PyRuntimeError.exception("ValueError", "format padding too large")
+        }
         let pad = String(repeating: fill, count: padCount)
         switch effectiveAlign {
         case "<": return signPrefix + basePrefix + body + pad

@@ -504,6 +504,9 @@ actor WebSearchService {
         if let reason = Self.validatePublicURL(rendered.finalURL) {
             throw WebToolError.blockedURL(reason)
         }
+        if resolvesHostnames, rendered.finalURL.host != url.host, let reason = await Self.publicURLViolation(rendered.finalURL) {
+            throw WebToolError.blockedURL(reason)
+        }
         if WebHTMLParser.looksLikeChallengePage(rendered.html) {
             throw WebToolError.botProtection(url.host ?? "The site")
         }

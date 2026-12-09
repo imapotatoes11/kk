@@ -398,14 +398,14 @@ final class WebSearchToolTests: XCTestCase {
         for filter in WebKitPageRenderer.privateNetworkFilters {
             XCTAssertNoThrow(try NSRegularExpression(pattern: filter), filter)
         }
-        let samples = ["http://127.0.0.1/", "http://192.168.1.1/x", "ws://10.0.0.5:8080/", "http://user@example.com/", "http://[::1]/", "http://2130706433/", "http://172.20.1.1/"]
+        let samples = ["http://127.0.0.1/", "http://192.168.1.1/x", "http://printer.local./", "http://nas.lan/", "http://0.0.0.0/", "ws://10.0.0.5:8080/", "http://user@example.com/", "http://[::1]/", "http://2130706433/", "http://172.20.1.1/"]
         for sample in samples {
             let matched = WebKitPageRenderer.privateNetworkFilters.contains { filter in
                 sample.range(of: filter, options: [.regularExpression, .caseInsensitive]) != nil
             }
             XCTAssertTrue(matched, sample)
         }
-        for sample in ["https://example.com/", "https://cdn.172.example.com/a.js", "https://10fastfingers.com/"] {
+        for sample in ["https://example.com/", "https://cdn.172.example.com/a.js", "https://10fastfingers.com/", "https://01.org/", "https://0x.org/", "https://0.gravatar.com/a", "https://www.local.gov.uk/", "https://localhost.tiangolo.com/", "https://news.local.com/"] {
             let matched = WebKitPageRenderer.privateNetworkFilters.contains { filter in
                 sample.range(of: filter, options: [.regularExpression, .caseInsensitive]) != nil
             }

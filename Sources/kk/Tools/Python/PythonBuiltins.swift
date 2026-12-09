@@ -346,7 +346,7 @@ extension PythonRuntime {
             }
             if let n = first.asBigInt {
                 if ndigits >= 0 { return .int(n) }
-                let factor = Foundation.pow(10.0, Double(-ndigits))
+                let factor = Foundation.pow(10.0, -Double(ndigits))
                 let rounded = (n.doubleValue / factor).rounded(.toNearestOrEven) * factor
                 return .int(PyBigInt.fromDoubleTruncating(rounded) ?? n)
             }
@@ -502,8 +502,12 @@ extension PythonRuntime {
         reg("reversed") { rt, args, _ in
             guard args.count == 1 else { throw PyRuntimeError.exception("TypeError", "reversed() takes exactly one argument") }
             if case .range(let r) = (try args.arg(0)) {
-                let items = (0..<r.count).reversed().compactMap { r[$0] }.map { PyValue.int(PyBigInt($0)) }
-                return .iterator(PyIterator(array: items))
+                var index = r.count - 1
+                return .iterator(PyIterator { _ in
+                    guard index >= 0, let value = r[index] else { return nil }
+                    index -= 1
+                    return .int(PyBigInt(value))
+                })
             }
             let items = try rt.collectIterable((try args.arg(0)))
             return .iterator(PyIterator(array: Array(items.reversed())))
@@ -1127,18 +1131,21 @@ extension PythonRuntime {
             guard let w = args.first?.asInt else { throw PyRuntimeError.exception("TypeError", "ljust() requires width") }
             guard w <= PythonRuntime.maxStringBytes else { throw PyRuntimeError.exception("MemoryError", "width too large") }
             let fill = (args.count > 1 ? (try args.arg(1)).str().first : nil) ?? " "
+            guard w <= PythonRuntime.maxStringBytes / max(1, String(fill).utf8.count) else { throw PyRuntimeError.exception("MemoryError", "width too large") }
             return .string(s.count >= w ? s : s + String(repeating: fill, count: w - s.count))
         }
         case "rjust": return m { _, args, _ in
             guard let w = args.first?.asInt else { throw PyRuntimeError.exception("TypeError", "rjust() requires width") }
             guard w <= PythonRuntime.maxStringBytes else { throw PyRuntimeError.exception("MemoryError", "width too large") }
             let fill = (args.count > 1 ? (try args.arg(1)).str().first : nil) ?? " "
+            guard w <= PythonRuntime.maxStringBytes / max(1, String(fill).utf8.count) else { throw PyRuntimeError.exception("MemoryError", "width too large") }
             return .string(s.count >= w ? s : String(repeating: fill, count: w - s.count) + s)
         }
         case "center": return m { _, args, _ in
             guard let w = args.first?.asInt else { throw PyRuntimeError.exception("TypeError", "center() requires width") }
             guard w <= PythonRuntime.maxStringBytes else { throw PyRuntimeError.exception("MemoryError", "width too large") }
             let fill = (args.count > 1 ? (try args.arg(1)).str().first : nil) ?? " "
+            guard w <= PythonRuntime.maxStringBytes / max(1, String(fill).utf8.count) else { throw PyRuntimeError.exception("MemoryError", "width too large") }
             guard s.count < w else { return .string(s) }
             let total = w - s.count
             let left = total / 2

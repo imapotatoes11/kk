@@ -876,15 +876,15 @@ enum PythonStdlibMath {
         binOp("__rtruediv__") { a, b in try PyFractionData(b.num * a.den, b.den * a.num) }
 
         cls.attributes["__neg__"] = .nativeFunction(PyNativeFunction(name: "Fraction.__neg__") { _, args, _ in
-            let a = (try toFrac((try args.arg(0))))!
+            guard let a = try toFrac((try args.arg(0))) else { throw PyRuntimeError.exception("TypeError", "expected a Fraction") }
             return makeInstance(try PyFractionData(-a.num, a.den))
         })
         cls.attributes["__abs__"] = .nativeFunction(PyNativeFunction(name: "Fraction.__abs__") { _, args, _ in
-            let a = (try toFrac((try args.arg(0))))!
+            guard let a = try toFrac((try args.arg(0))) else { throw PyRuntimeError.exception("TypeError", "expected a Fraction") }
             return makeInstance(try PyFractionData(a.num.magnitude, a.den))
         })
         cls.attributes["__float__"] = .nativeFunction(PyNativeFunction(name: "Fraction.__float__") { _, args, _ in
-            let a = (try toFrac((try args.arg(0))))!
+            guard let a = try toFrac((try args.arg(0))) else { throw PyRuntimeError.exception("TypeError", "expected a Fraction") }
             return .float(a.num.doubleValue / a.den.doubleValue)
         })
         cls.attributes["__eq__"] = .nativeFunction(PyNativeFunction(name: "Fraction.__eq__") { _, args, _ in
@@ -898,11 +898,11 @@ enum PythonStdlibMath {
             return .bool(a.num * b.den < b.num * a.den)
         })
         cls.attributes["__str__"] = .nativeFunction(PyNativeFunction(name: "Fraction.__str__") { _, args, _ in
-            let a = (try toFrac((try args.arg(0))))!
+            guard let a = try toFrac((try args.arg(0))) else { throw PyRuntimeError.exception("TypeError", "expected a Fraction") }
             return .string(a.den == .one ? "\(a.num)" : "\(a.num)/\(a.den)")
         })
         cls.attributes["__repr__"] = .nativeFunction(PyNativeFunction(name: "Fraction.__repr__") { _, args, _ in
-            let a = (try toFrac((try args.arg(0))))!
+            guard let a = try toFrac((try args.arg(0))) else { throw PyRuntimeError.exception("TypeError", "expected a Fraction") }
             return .string("Fraction(\(a.num), \(a.den))")
         })
 

@@ -51,21 +51,14 @@ actor PythonSession {
     func execute(_ code: String, reset: Bool = false) async -> PythonExecutionResult {
         await acquire()
         defer { release() }
-        if reset {
-            runtime.reset()
-        }
-        let job = PythonJob(runtime: runtime, code: code)
-        let outcome = await withTaskCancellationHandler {
-            await job.run(hardLimit: timeout + Self.abandonGrace)
-        } onCancel: {
-            job.cancel()
+        let outcome = await runOnInterpreterThread { runtime, isCancelled in
+            if reset { runtime.reset() }
+            return runtime.execute(code, isCancelled: isCancelled)
         }
         switch outcome {
         case .finished(let result):
             return result
         case .abandoned:
-            // The old interpreter may still be unwinding on its thread; never touch it again.
-            runtime = PythonRuntime(maxSteps: maxSteps, timeout: timeout)
             return PythonExecutionResult(
                 stdout: "",
                 result: nil,
@@ -78,7 +71,28 @@ actor PythonSession {
     func reset() async {
         await acquire()
         defer { release() }
-        runtime.reset()
+        // Tearing down user data can recurse deeply (e.g. long tuple chains), so do it on the
+        // big-stack interpreter thread rather than the cooperative pool.
+        _ = await runOnInterpreterThread { runtime, _ in
+            runtime.reset()
+            return PythonExecutionResult(stdout: "", result: nil, error: nil, stepsExecuted: 0)
+        }
+    }
+
+    private func runOnInterpreterThread(
+        _ work: @escaping @Sendable (PythonRuntime, @escaping () -> Bool) -> PythonExecutionResult
+    ) async -> PythonJob.Outcome {
+        let job = PythonJob(runtime: runtime, work: work)
+        let outcome = await withTaskCancellationHandler {
+            await job.run(hardLimit: timeout + Self.abandonGrace)
+        } onCancel: {
+            job.cancel()
+        }
+        if case .abandoned = outcome {
+            // The old interpreter may still be unwinding on its thread; never touch it again.
+            runtime = PythonRuntime(maxSteps: maxSteps, timeout: timeout)
+        }
+        return outcome
     }
 
     private func acquire() async {
@@ -98,7 +112,7 @@ actor PythonSession {
     }
 }
 
-/// One interpreter run on its own thread. The runtime is only ever touched by that thread
+/// One unit of interpreter work on its own thread. The runtime is only touched by that thread
 /// while the job is live, and the owning session waits (or abandons it) before reuse.
 private final class PythonJob: @unchecked Sendable {
     enum Outcome: Sendable {
@@ -106,19 +120,20 @@ private final class PythonJob: @unchecked Sendable {
         case abandoned
     }
 
-    private let runtime: PythonRuntime
-    private let code: String
     private let lock = NSLock()
+    private var runtime: PythonRuntime?
+    private let work: @Sendable (PythonRuntime, @escaping () -> Bool) -> PythonExecutionResult
     private var cancelled = false
     private var continuation: CheckedContinuation<Outcome, Never>?
     private var completed = false
+    private var watchdog: DispatchWorkItem?
 
     /// Deep recursion in a tree-walking interpreter needs far more stack than a pool thread's 512 KB.
     static let stackSize = 256 * 1024 * 1024
 
-    init(runtime: PythonRuntime, code: String) {
+    init(runtime: PythonRuntime, work: @escaping @Sendable (PythonRuntime, @escaping () -> Bool) -> PythonExecutionResult) {
         self.runtime = runtime
-        self.code = code
+        self.work = work
     }
 
     var isCancelled: Bool {
@@ -132,14 +147,32 @@ private final class PythonJob: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// Hands the runtime to the worker thread and drops the job's reference, so if the session
+    /// abandons this run, the interpreter is freed on the big-stack thread when it finishes.
+    private func takeRuntime() -> PythonRuntime? {
+        lock.lock(); defer { lock.unlock() }
+        let taken = runtime
+        runtime = nil
+        return taken
+    }
+
     func run(hardLimit: TimeInterval) async -> Outcome {
         await withCheckedContinuation { (cont: CheckedContinuation<Outcome, Never>) in
+            let watchdog = DispatchWorkItem { [weak self] in
+                self?.cancel()
+                self?.finish(.abandoned)
+            }
             lock.lock()
             continuation = cont
+            self.watchdog = watchdog
             lock.unlock()
 
             let thread = Thread { [self] in
-                let result = runtime.execute(code, isCancelled: { [weak self] in self?.isCancelled ?? true })
+                guard let runtime = takeRuntime() else {
+                    finish(.abandoned)
+                    return
+                }
+                let result = work(runtime, { [weak self] in self?.isCancelled ?? true })
                 finish(.finished(result))
             }
             thread.stackSize = Self.stackSize
@@ -147,10 +180,7 @@ private final class PythonJob: @unchecked Sendable {
             thread.name = "kk.python"
             thread.start()
 
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + hardLimit) { [self] in
-                cancel()
-                finish(.abandoned)
-            }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + hardLimit, execute: watchdog)
         }
     }
 
@@ -162,7 +192,10 @@ private final class PythonJob: @unchecked Sendable {
         }
         completed = true
         continuation = nil
+        let watchdog = self.watchdog
+        self.watchdog = nil
         lock.unlock()
+        watchdog?.cancel()
         cont.resume(returning: outcome)
     }
 }
@@ -1336,8 +1369,16 @@ final class PythonRuntime {
         case .bytes(let b):
             return .bytes(applySlice(b, slice: slice))
         case .range(let r):
-            let items = (0..<r.count).compactMap { r[$0] }.map { PyValue.int(PyBigInt($0)) }
-            return .list(PyList(applySlice(items, slice: slice)))
+            // Slicing a range yields a range (O(1)), as in CPython; never materialize it.
+            let (lo, hi, step) = slice.indices(length: r.count)
+            let start = Int128(r.start) + Int128(lo) * Int128(r.step)
+            let stop = Int128(r.start) + Int128(hi) * Int128(r.step)
+            let newStep = Int128(r.step) * Int128(step)
+            let bounds = Int128(Int.min)...Int128(Int.max)
+            guard bounds.contains(start), bounds.contains(stop), bounds.contains(newStep) else {
+                throw PyRuntimeError.exception("OverflowError", "range slice out of bounds")
+            }
+            return .range(PyRange(start: Int(start), stop: Int(stop), step: Int(newStep)))
         case .instance(let inst):
             if let getitem = inst.pyClass.lookupAttribute("__getitem__") {
                 return try callBound(getitem, receiver: obj, args: [.slice(slice)], kwargs: [:])
@@ -1355,9 +1396,13 @@ final class PythonRuntime {
             l.items[idx] = value
         case (.list(let l), .slice(let s, let e, let st)):
             let slice = try evalSlice(start: s, stop: e, step: st, in: scope)
+            if slice.step == 0 { throw PyRuntimeError.exception("ValueError", "slice step cannot be zero") }
             let replacement = try collectIterable(value)
             let (lo, hi, step) = slice.indices(length: l.items.count)
             if step == 1 {
+                guard l.items.count - (max(lo, hi) - lo) + replacement.count <= maxCollectionSize else {
+                    throw PyRuntimeError.exception("MemoryError", "list too large")
+                }
                 l.items.replaceSubrange(lo..<max(lo, hi), with: replacement)
             } else {
                 var indices: [Int] = []
@@ -1500,7 +1545,7 @@ final class PythonRuntime {
             case "^": return .int(a ^ b)
             case "<<":
                 guard let s = b.intValue, s >= 0 else { throw PyRuntimeError.exception("ValueError", "negative shift count") }
-                guard a.bitLength + s <= PyBigInt.maxBitLength else { throw PyRuntimeError.exception("OverflowError", "shift count too large") }
+                guard s <= PyBigInt.maxBitLength, a.bitLength <= PyBigInt.maxBitLength - s else { throw PyRuntimeError.exception("OverflowError", "shift count too large") }
                 return .int(a << s)
             case ">>":
                 guard let s = b.intValue, s >= 0 else { throw PyRuntimeError.exception("ValueError", "negative shift count") }
@@ -1544,11 +1589,11 @@ final class PythonRuntime {
             return .string(a + b)
         case ("*", .string(let s), _ ) where rhs.asInt != nil:
             let n = max(0, rhs.asInt!)
-            guard n == 0 || s.count <= 1_000_000 / n else { throw PyRuntimeError.exception("MemoryError", "repeated string too large") }
+            guard n == 0 || s.utf8.count <= Self.maxStringBytes / n else { throw PyRuntimeError.exception("MemoryError", "repeated string too large") }
             return .string(String(repeating: s, count: n))
         case ("*", _, .string(let s)) where lhs.asInt != nil:
             let n = max(0, lhs.asInt!)
-            guard n == 0 || s.count <= 1_000_000 / n else { throw PyRuntimeError.exception("MemoryError", "repeated string too large") }
+            guard n == 0 || s.utf8.count <= Self.maxStringBytes / n else { throw PyRuntimeError.exception("MemoryError", "repeated string too large") }
             return .string(String(repeating: s, count: n))
         case ("%", .string(let fmt), _):
             return .string(try formatPercent(fmt, arg: rhs))

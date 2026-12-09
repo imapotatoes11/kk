@@ -221,6 +221,14 @@ final class PythonInterpreterTests: XCTestCase {
             ("import json\na = []\na.append(a)\njson.dumps(a)", "ValueError"),
             ("a = []\na.append(a)\nb = []\nb.append(b)\na == b", "RecursionError"),
             ("import re\nre.search('(a+)+$', 'a' * 35 + '!')", "TimeoutError"),
+            ("import json\njson.dumps([1 << 2000])", "OverflowError"),
+            ("1 << (2**63 - 1)", "OverflowError"),
+            ("import fractions\nfractions.Fraction.__neg__('x')", "TypeError"),
+            ("import functools\nfunctools.lru_cache()()", "TypeError"),
+            ("import dataclasses\ndataclasses.dataclass()()", "TypeError"),
+            ("s = 'a' + chr(769) * 100000\ns * 1000000", "MemoryError"),
+            ("import re\nre.sub('.', 'a' * 100000, 'x' * 100000)", "MemoryError"),
+            ("a = [1, 2]\na[::0] = []", "ValueError"),
         ]
         for (code, expected) in cases {
             let res = run(code)
@@ -238,6 +246,11 @@ final class PythonInterpreterTests: XCTestCase {
         XCTAssertEqual(run("a = [1, 2, 3]\na[2:1] = [9]\na").result, "[1, 2, 9, 3]")
         XCTAssertEqual(run("len(range(-2**63, 2**63 - 1))").result, "9223372036854775807")
         XCTAssertEqual(run("'abc'.replace('', '-')").result, "'-a-b-c-'")
+        XCTAssertEqual(run("range(10**12)[:1]").result, "range(0, 1)")
+        XCTAssertEqual(run("next(reversed(range(10**12)))").result, "999999999999")
+        XCTAssertEqual(run("import bisect\na = [1, 2]\nbisect.insort(a, 0, 10)\na").result, "[1, 2, 0]")
+        XCTAssertEqual(run("import io\ns = io.StringIO('ab')\ns.read(1)\ns.read(2**63 - 1)").result, "'b'")
+        XCTAssertNil(run("a = [1]\nfor _ in range(30):\n    a = [a, a]\nlen(repr(a))").error)
     }
 
     func testWithStatementDoesNotSwallowReturn() {

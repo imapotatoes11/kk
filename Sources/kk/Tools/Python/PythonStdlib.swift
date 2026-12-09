@@ -411,22 +411,39 @@ enum PythonStdlib {
         let decodeErr = PyClass(name: "JSONDecodeError", bases: [runtime.exceptionClasses["ValueError"]!])
 
         func toJSONObject(_ val: PyValue, depth: Int = 0) throws -> Any {
+            var budget = 1_000_000
+            return try toJSONObject(val, depth: depth, budget: &budget)
+        }
+
+        func toJSONObject(_ val: PyValue, depth: Int, budget: inout Int) throws -> Any {
             guard depth < 500 else {
                 throw PyRuntimeError.exception("ValueError", "Circular reference detected (or nesting too deep)")
             }
+            budget -= 1
+            guard budget >= 0 else { throw PyRuntimeError.exception("ValueError", "object too large to serialize") }
             switch val {
             case .none: return NSNull()
             case .bool(let b): return b
-            case .int(let n): return n.int64Value.map(NSNumber.init(value:)) ?? NSNumber(value: n.doubleValue)
+            case .int(let n):
+                if let small = n.int64Value { return NSNumber(value: small) }
+                // JSONSerialization raises an uncatchable ObjC exception on non-finite numbers.
+                guard n.doubleValue.isFinite else { throw PyRuntimeError.exception("OverflowError", "int too large to serialize as JSON") }
+                return NSNumber(value: n.doubleValue)
             case .float(let f):
                 guard f.isFinite else { throw PyRuntimeError.exception("ValueError", "Out of range float values are not JSON compliant") }
                 return NSNumber(value: f)
             case .string(let s): return s
-            case .list(let l): return try l.items.map { try toJSONObject($0, depth: depth + 1) }
-            case .tuple(let t): return try t.map { try toJSONObject($0, depth: depth + 1) }
+            case .list(let l):
+                var out: [Any] = []
+                for item in l.items { out.append(try toJSONObject(item, depth: depth + 1, budget: &budget)) }
+                return out
+            case .tuple(let t):
+                var out: [Any] = []
+                for item in t { out.append(try toJSONObject(item, depth: depth + 1, budget: &budget)) }
+                return out
             case .dict(let d):
                 var obj: [String: Any] = [:]
-                for e in d.allEntries { obj[e.key.str()] = try toJSONObject(e.value, depth: depth + 1) }
+                for e in d.allEntries { obj[e.key.str()] = try toJSONObject(e.value, depth: depth + 1, budget: &budget) }
                 return obj
             default:
                 throw PyRuntimeError.exception("TypeError", "Object of type \(val.typeName) is not JSON serializable")
@@ -617,6 +634,7 @@ enum PythonStdlib {
                     out += try rt.strValue(res)
                 }
                 lastLoc = m.range.location + m.range.length
+                guard out.utf8.count <= PythonRuntime.maxStringBytes else { throw PyRuntimeError.exception("MemoryError", "substituted string too large") }
             }
             out += ns.substring(from: lastLoc)
             return (out, limit)
@@ -765,6 +783,7 @@ enum PythonStdlib {
         sioCls.attributes["write"] = .nativeFunction(PyNativeFunction(name: "StringIO.write") { _, args, _ in
             guard case .instance(let i) = (try args.arg(0)), let buf = i.nativeData as? StringBuffer else { return .int(.zero) }
             let s = (try args.arg(1)).str()
+            guard buf.text.utf8.count + s.utf8.count <= PythonRuntime.maxStringBytes else { throw PyRuntimeError.exception("MemoryError", "StringIO buffer too large") }
             buf.text.append(s)
             buf.pos = buf.text.count
             return .int(PyBigInt(s.count))
@@ -778,7 +797,7 @@ enum PythonStdlib {
             let chars = Array(buf.text)
             let start = min(buf.pos, chars.count)
             let size = args.count > 1 ? (try args.arg(1)).asInt : nil
-            let end = size.map { min(chars.count, start + max(0, $0)) } ?? chars.count
+            let end = size.map { start + min(chars.count - start, max(0, $0)) } ?? chars.count
             buf.pos = end
             return .string(String(chars[start..<end]))
         })
@@ -923,7 +942,10 @@ enum PythonStdlib {
         let hashCls = PyClass(name: "Hash")
         hashCls.attributes["update"] = .nativeFunction(PyNativeFunction(name: "Hash.update") { _, args, _ in
             guard case .instance(let i) = (try args.arg(0)), let buf = i.nativeData as? HashBuffer else { return .none }
-            if case .bytes(let b) = (try args.arg(1)) { buf.data.append(contentsOf: b) }
+            if case .bytes(let b) = (try args.arg(1)) {
+                guard buf.data.count + b.count <= PythonRuntime.maxStringBytes else { throw PyRuntimeError.exception("MemoryError", "hash input too large") }
+                buf.data.append(contentsOf: b)
+            }
             else { throw PyRuntimeError.exception("TypeError", "Strings must be encoded before hashing") }
             return .none
         })
@@ -1134,7 +1156,7 @@ enum PythonStdlib {
                 }
                 if cls.attributes["__repr__"] == nil {
                     cls.attributes["__repr__"] = .nativeFunction(PyNativeFunction(name: "__repr__") { _, rArgs, _ in
-                        guard case .instance(let inst) = rArgs[0] else { return .string("\(cls.name)()") }
+                        guard case .instance(let inst) = (try rArgs.arg(0)) else { return .string("\(cls.name)()") }
                         let body = inst.attributes.keys.sorted().map { "\($0)=\(inst.attributes[$0]!.repr())" }.joined(separator: ", ")
                         return .string("\(cls.name)(\(body))")
                     })
@@ -1142,7 +1164,7 @@ enum PythonStdlib {
                 return .classObject(cls)
             }
             if let first = args.first, case .classObject = first { return wrap(first) }
-            return .nativeFunction(PyNativeFunction(name: "dataclass_inner") { _, dArgs, _ in wrap(dArgs[0]) })
+            return .nativeFunction(PyNativeFunction(name: "dataclass_inner") { _, dArgs, _ in wrap((try dArgs.arg(0))) })
         }
         return PyModule(name: "dataclasses", attributes: [
             "dataclass": .nativeFunction(decorator),

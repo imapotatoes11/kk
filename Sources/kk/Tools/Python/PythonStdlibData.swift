@@ -219,6 +219,7 @@ enum PythonStdlibData {
         final class DequeData {
             var items: [PyValue] = []
             let maxlen: Int?
+            deinit { PyValueReleaser.release(&items) }
             init(items: [PyValue], maxlen: Int?) {
                 self.maxlen = maxlen
                 if let m = maxlen { self.items = Array(items.suffix(max(0, m))) } else { self.items = items }
@@ -499,9 +500,11 @@ enum PythonStdlibData {
                     let cur = pos
                     pos += 1
                     if cur == nextEmit {
-                        nextEmit += max(1, step)
+                        let (next, overflow) = nextEmit.addingReportingOverflow(max(1, step))
+                        nextEmit = overflow ? Int.max : next
                         return val
                     }
+                    try rt.tick()
                 }
             })
         }
@@ -795,27 +798,27 @@ enum PythonStdlibData {
                 return makeMemoWrapper(first)
             }
             return .nativeFunction(PyNativeFunction(name: "lru_cache_decorator") { _, dArgs, _ in
-                makeMemoWrapper(dArgs[0])
+                makeMemoWrapper((try dArgs.arg(0)))
             })
         }
         fn("wraps") { _, _, _ in
-            .nativeFunction(PyNativeFunction(name: "wraps_decorator") { _, dArgs, _ in dArgs[0] })
+            .nativeFunction(PyNativeFunction(name: "wraps_decorator") { _, dArgs, _ in (try dArgs.arg(0)) })
         }
         fn("cmp_to_key") { _, args, _ in
             let cmp = (try args.arg(0))
             let keyCls = PyClass(name: "K")
             keyCls.nativeInit = { _, cArgs, _ in
-                let inst = PyInstance(pyClass: keyCls, nativeData: cArgs[0])
+                let inst = PyInstance(pyClass: keyCls, nativeData: (try cArgs.arg(0)))
                 return .instance(inst)
             }
             keyCls.attributes["__lt__"] = .nativeFunction(PyNativeFunction(name: "K.__lt__") { rt, cArgs, _ in
-                guard case .instance(let a) = cArgs[0], case .instance(let b) = cArgs[1],
+                guard case .instance(let a) = (try cArgs.arg(0)), case .instance(let b) = (try cArgs.arg(1)),
                       let av = a.nativeData as? PyValue, let bv = b.nativeData as? PyValue else { return .bool(false) }
                 let r = try rt.callValue(cmp, args: [av, bv], kwargs: [:])
                 return .bool((r.asDouble ?? 0) < 0)
             })
             keyCls.attributes["__eq__"] = .nativeFunction(PyNativeFunction(name: "K.__eq__") { rt, cArgs, _ in
-                guard case .instance(let a) = cArgs[0], case .instance(let b) = cArgs[1],
+                guard case .instance(let a) = (try cArgs.arg(0)), case .instance(let b) = (try cArgs.arg(1)),
                       let av = a.nativeData as? PyValue, let bv = b.nativeData as? PyValue else { return .bool(false) }
                 let r = try rt.callValue(cmp, args: [av, bv], kwargs: [:])
                 return .bool((r.asDouble ?? 1) == 0)
@@ -931,8 +934,8 @@ enum PythonStdlibData {
     static func buildBisectModule() -> PyModule {
         var attrs: [String: PyValue] = [:]
         func search(_ rt: PythonRuntime, list: [PyValue], target: PyValue, lo: Int, hi: Int, left: Bool) throws -> Int {
-            var l = max(0, lo)
-            var h = min(list.count, hi)
+            var l = max(0, min(list.count, lo))
+            var h = max(l, min(list.count, hi))
             while l < h {
                 let mid = (l + h) / 2
                 let cmp = try rt.compareOrder(list[mid], target)
