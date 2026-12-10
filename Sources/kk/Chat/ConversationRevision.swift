@@ -7,6 +7,7 @@ struct MessageVersion: Equatable, Sendable {
     var generationStartedAt: Date?
     var reasoningStartedAt: Date?
     var reasoningEndedAt: Date?
+    var accumulatedThinkingDuration: TimeInterval = 0
     var isInferred: Bool
     var toolActivities: [ToolActivity] = []
     var toolTurns: [ToolTurnRecord] = []

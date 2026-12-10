@@ -12,6 +12,15 @@ struct ToolTurnRecord: Equatable, Sendable {
 }
 
 struct ChatMessage: Identifiable, Equatable, Sendable {
+    enum StreamingPhase: Equatable, Sendable {
+        case idle
+        case waiting
+        case thinking
+        case runningTool
+        case analyzing
+        case writing
+    }
+
     let id: UUID
     let role: Role
     var content: String
@@ -28,12 +37,16 @@ struct ChatMessage: Identifiable, Equatable, Sendable {
     var generationStartedAt: Date?
     var reasoningStartedAt: Date?
     var reasoningEndedAt: Date?
+    var accumulatedThinkingDuration: TimeInterval = 0
     var toolActivities: [ToolActivity] = []
     var toolTurns: [ToolTurnRecord] = []
+    /// Live phase of an in-flight assistant turn; `.idle` once complete or stopped.
+    var streamingPhase: StreamingPhase = .idle
 
     var version: MessageVersion {
         MessageVersion(content: content, reasoning: reasoning, generationStartedAt: generationStartedAt,
-            reasoningStartedAt: reasoningStartedAt, reasoningEndedAt: reasoningEndedAt, isInferred: isInferred,
+            reasoningStartedAt: reasoningStartedAt, reasoningEndedAt: reasoningEndedAt,
+            accumulatedThinkingDuration: accumulatedThinkingDuration, isInferred: isInferred,
             toolActivities: toolActivities, toolTurns: toolTurns)
     }
 
@@ -56,14 +69,21 @@ struct ChatMessage: Identifiable, Equatable, Sendable {
         generationStartedAt = version.generationStartedAt
         reasoningStartedAt = version.reasoningStartedAt
         reasoningEndedAt = version.reasoningEndedAt
+        accumulatedThinkingDuration = version.accumulatedThinkingDuration
         isInferred = version.isInferred
         toolActivities = version.toolActivities
         toolTurns = version.toolTurns
+        streamingPhase = .idle
     }
 
     func thinkingDuration(at now: Date = .now) -> TimeInterval {
-        guard let reasoningStartedAt else { return 0 }
-        return max(0, (reasoningEndedAt ?? now).timeIntervalSince(reasoningStartedAt))
+        let current: TimeInterval
+        if let reasoningStartedAt {
+            current = max(0, (reasoningEndedAt ?? now).timeIntervalSince(reasoningStartedAt))
+        } else {
+            current = 0
+        }
+        return accumulatedThinkingDuration + current
     }
 
     init(id: UUID = UUID(), role: Role, content: String, screenData: Data? = nil, additionalScreenData: [Data] = [], screenNames: [String] = [], screenDisplays: [CapturedDisplay] = [], attachments: [Attachment] = []) {

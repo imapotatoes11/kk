@@ -370,6 +370,7 @@ final class ChatController: ObservableObject {
         var assistant = ChatMessage(id: assistantID, role: .assistant, content: "")
         assistant.generationStartedAt = .now
         assistant.isComplete = false
+        assistant.streamingPhase = .waiting
         messages.append(assistant)
         generationState = .streaming
 
@@ -392,27 +393,33 @@ final class ChatController: ObservableObject {
                         tools: roundTools
                     )
                     var turnContent = ""
+                    var turnReasoning = ""
                     var accumulator = ToolCallAccumulator()
+                    let activityBase: Int
+                    if let index = self?.messages.firstIndex(where: { $0.id == assistantID }) {
+                        activityBase = self?.messages[index].toolActivities.count ?? 0
+                        if round > 0 {
+                            self?.messages[index].streamingPhase = .analyzing
+                        }
+                    } else {
+                        activityBase = 0
+                    }
 
                     for try await delta in apiClient.streamCompletion(request: roundRequest, configuration: configuration) {
                         try Task.checkCancellation()
                         guard let self, self.activeGenerationID == generationID else { return }
                         if let index = self.messages.firstIndex(where: { $0.id == assistantID }) {
-                            switch delta {
-                            case .content(let text):
-                                if self.messages[index].reasoningStartedAt != nil && self.messages[index].reasoningEndedAt == nil {
-                                    self.messages[index].reasoningEndedAt = .now
-                                }
-                                if round > 0 && turnContent.isEmpty && !self.messages[index].content.isEmpty && !self.messages[index].content.hasSuffix("\n") {
-                                    self.messages[index].content.append("\n\n")
-                                }
-                                turnContent.append(text)
-                                self.messages[index].content.append(text)
-                            case .reasoning(let text):
-                                if self.messages[index].reasoningStartedAt == nil { self.messages[index].reasoningStartedAt = .now }
-                                self.messages[index].reasoning.append(text)
-                            case .toolCallDelta(let tcDelta):
-                                accumulator.append(tcDelta)
+                            var updated = self.messages[index]
+                            if Self.applyStreamDelta(
+                                delta,
+                                round: round,
+                                roundActivityBase: activityBase,
+                                turnContent: &turnContent,
+                                turnReasoning: &turnReasoning,
+                                accumulator: &accumulator,
+                                to: &updated
+                            ) {
+                                self.messages[index] = updated
                             }
                         }
                     }
@@ -421,11 +428,12 @@ final class ChatController: ObservableObject {
                     let calls = accumulator.build()
                     guard !calls.isEmpty else { break }
 
-                    // Register running tool activities in the UI before executing.
-                    let initialActivities = calls.map(Self.uniqueInitialActivity(for:))
-                    let activityBase = self.messages.first(where: { $0.id == assistantID })?.toolActivities.count ?? 0
+                    // Populate full parsed arguments for running tool activities before executing.
                     if let index = self.messages.firstIndex(where: { $0.id == assistantID }) {
-                        self.messages[index].toolActivities.append(contentsOf: initialActivities)
+                        var updated = self.messages[index]
+                        Self.finalizeInitialToolActivities(for: calls, baseIndex: activityBase, into: &updated.toolActivities)
+                        updated.streamingPhase = .runningTool
+                        self.messages[index] = updated
                     }
 
                     // Execute all tool calls in this round concurrently (preserving original order).
@@ -470,12 +478,16 @@ final class ChatController: ObservableObject {
                             toolCalls: calls,
                             results: recordResults
                         ))
+                        self.messages[index].streamingPhase = .analyzing
                     }
                 }
 
                 guard let self else { return }
                 guard self.activeGenerationID == generationID else { return }
-                if let index = self.messages.firstIndex(where: { $0.id == assistantID }) { self.messages[index].isComplete = true }
+                if let index = self.messages.firstIndex(where: { $0.id == assistantID }) {
+                    self.messages[index].isComplete = true
+                    self.messages[index].streamingPhase = .idle
+                }
                 if markScreens > 0 {
                     // Runs before the answer counts as finished, so Stop cancels it and the
                     // follow-up capture and drawing canvas wait until the marks are placed.
@@ -493,21 +505,33 @@ final class ChatController: ObservableObject {
             } catch is CancellationError {
                 guard let self else { return }
                 guard self.activeGenerationID == generationID else { return }
+                if let index = self.messages.firstIndex(where: { $0.id == assistantID }) {
+                    Self.settleRunningToolActivities(in: &self.messages[index], reason: "Cancelled")
+                }
                 self.generationState = .completed
                 self.currentGenerationTask = nil
             } catch let error as KKError {
                 guard let self else { return }
                 guard self.activeGenerationID == generationID else { return }
+                if let index = self.messages.firstIndex(where: { $0.id == assistantID }) {
+                    Self.settleRunningToolActivities(in: &self.messages[index], reason: error.localizedDescription)
+                }
                 self.generationState = .error(error)
                 self.currentGenerationTask = nil
             } catch let error as URLError {
                 guard let self else { return }
                 guard self.activeGenerationID == generationID else { return }
+                if let index = self.messages.firstIndex(where: { $0.id == assistantID }) {
+                    Self.settleRunningToolActivities(in: &self.messages[index], reason: error.localizedDescription)
+                }
                 self.generationState = .error(.network(error.localizedDescription))
                 self.currentGenerationTask = nil
             } catch {
                 guard let self else { return }
                 guard self.activeGenerationID == generationID else { return }
+                if let index = self.messages.firstIndex(where: { $0.id == assistantID }) {
+                    Self.settleRunningToolActivities(in: &self.messages[index], reason: error.localizedDescription)
+                }
                 self.generationState = .error(.streamFailed(error.localizedDescription))
                 self.currentGenerationTask = nil
             }
@@ -528,9 +552,7 @@ final class ChatController: ObservableObject {
         defer { if let stoppedID { checkAnswer(stoppedID) } }
         // Tool updates are ignored once the generation ID rotates, so settle spinners now.
         if let stoppedID, let index = messages.firstIndex(where: { $0.id == stoppedID }) {
-            for actIdx in messages[index].toolActivities.indices where messages[index].toolActivities[actIdx].status.isRunning {
-                messages[index].toolActivities[actIdx].status = .failed("Stopped")
-            }
+            Self.settleRunningToolActivities(in: &messages[index], reason: "Stopped")
         }
         if let stoppedID { registerStoppedScreenAnnotations(stoppedID) }
         finishThinking()
@@ -684,6 +706,7 @@ final class ChatController: ObservableObject {
                         var answer = ChatMessage(id: original[answerIndex].id, role: .assistant, content: "")
                         answer.isComplete = false
                         answer.generationStartedAt = .now
+                        answer.streamingPhase = .waiting
                         let webEnabled = self.preferences.webSearchEnabled
                         let pythonEnabled = self.preferences.pythonInterpreterEnabled
                         let activeTools = ToolExecutor.toolDefinitions(webSearch: webEnabled, pythonInterpreter: pythonEnabled)
@@ -697,33 +720,36 @@ final class ChatController: ObservableObject {
                             let roundTools = (round < Self.maxToolRounds && !activeTools.isEmpty) ? activeTools : nil
                             let request = ChatCompletionRequest(model: configuration.model, messages: workingMessages, stream: true, tools: roundTools)
                             var turnContent = ""
+                            var turnReasoning = ""
                             var accumulator = ToolCallAccumulator()
-                            for try await delta in apiClient.streamCompletion(request: request, configuration: configuration) {
-                                try Task.checkCancellation()
-                                guard self.revisionID == id else { return }
-                                switch delta {
-                                case .content(let text):
-                                    if answer.reasoningStartedAt != nil && answer.reasoningEndedAt == nil { answer.reasoningEndedAt = .now }
-                                    if round > 0 && turnContent.isEmpty && !answer.content.isEmpty && !answer.content.hasSuffix("\n") {
-                                        answer.content += "\n\n"
-                                    }
-                                    turnContent += text
-                                    answer.content += text
-                                case .reasoning(let text):
-                                    if answer.reasoningStartedAt == nil { answer.reasoningStartedAt = .now }
-                                    answer.reasoning += text
-                                case .toolCallDelta(let tcDelta):
-                                    accumulator.append(tcDelta)
-                                }
+                            let activityBase = answer.toolActivities.count
+                            if round > 0 {
+                                answer.streamingPhase = .analyzing
                                 var preview = revised
                                 preview[answerIndex] = answer
                                 self.revisionPreview = preview
                             }
+                            for try await delta in apiClient.streamCompletion(request: request, configuration: configuration) {
+                                try Task.checkCancellation()
+                                guard self.revisionID == id else { return }
+                                if Self.applyStreamDelta(
+                                    delta,
+                                    round: round,
+                                    roundActivityBase: activityBase,
+                                    turnContent: &turnContent,
+                                    turnReasoning: &turnReasoning,
+                                    accumulator: &accumulator,
+                                    to: &answer
+                                ) {
+                                    var preview = revised
+                                    preview[answerIndex] = answer
+                                    self.revisionPreview = preview
+                                }
+                            }
                             let calls = accumulator.build()
                             guard !calls.isEmpty else { break }
-                            let initialActivities = calls.map(Self.uniqueInitialActivity(for:))
-                            let activityBase = answer.toolActivities.count
-                            answer.toolActivities.append(contentsOf: initialActivities)
+                            Self.finalizeInitialToolActivities(for: calls, baseIndex: activityBase, into: &answer.toolActivities)
+                            answer.streamingPhase = .runningTool
                             var preview = revised
                             preview[answerIndex] = answer
                             self.revisionPreview = preview
@@ -755,8 +781,13 @@ final class ChatController: ObservableObject {
                                 recordResults.append(ToolTurnRecord.ToolResult(toolCallID: outcome.toolCallID, toolName: outcome.toolName, content: outcome.contentForModel))
                             }
                             answer.toolTurns.append(ToolTurnRecord(assistantContent: turnContent.isEmpty ? nil : turnContent, toolCalls: calls, results: recordResults))
+                            answer.streamingPhase = .analyzing
+                            var postToolPreview = revised
+                            postToolPreview[answerIndex] = answer
+                            self.revisionPreview = postToolPreview
                         }
                         answer.isComplete = true
+                        answer.streamingPhase = .idle
                         if answer.reasoningStartedAt != nil && answer.reasoningEndedAt == nil { answer.reasoningEndedAt = .now }
                         revised[answerIndex].replace(with: answer)
                     }
@@ -782,6 +813,114 @@ final class ChatController: ObservableObject {
                 for message in self.messages where message.role == .assistant { self.checkAnswer(message.id) }
             }
         }
+    }
+
+    private static func applyStreamDelta(
+        _ delta: CompletionDelta,
+        round: Int,
+        roundActivityBase: Int,
+        turnContent: inout String,
+        turnReasoning: inout String,
+        accumulator: inout ToolCallAccumulator,
+        to message: inout ChatMessage
+    ) -> Bool {
+        switch delta {
+        case .content(let text):
+            if message.reasoningStartedAt != nil && message.reasoningEndedAt == nil {
+                message.reasoningEndedAt = .now
+            }
+            if round > 0 && turnContent.isEmpty && !message.content.isEmpty && !message.content.hasSuffix("\n") {
+                message.content.append("\n\n")
+            }
+            turnContent.append(text)
+            message.content.append(text)
+            message.streamingPhase = .writing
+            return true
+        case .reasoning(let text):
+            if let started = message.reasoningStartedAt, let ended = message.reasoningEndedAt {
+                message.accumulatedThinkingDuration += max(0, ended.timeIntervalSince(started))
+                message.reasoningStartedAt = .now
+                message.reasoningEndedAt = nil
+            } else if message.reasoningStartedAt == nil {
+                message.reasoningStartedAt = .now
+            }
+            if round > 0 && turnReasoning.isEmpty && !message.reasoning.isEmpty && !message.reasoning.hasSuffix("\n") {
+                message.reasoning.append("\n\n")
+            }
+            turnReasoning.append(text)
+            message.reasoning.append(text)
+            message.streamingPhase = .thinking
+            return true
+        case .toolCallDelta(let tcDelta):
+            var changed = false
+            if message.reasoningStartedAt != nil && message.reasoningEndedAt == nil {
+                message.reasoningEndedAt = .now
+                changed = true
+            }
+            if message.streamingPhase != .runningTool {
+                message.streamingPhase = .runningTool
+                changed = true
+            }
+            accumulator.append(tcDelta)
+            if syncStreamingToolActivities(from: accumulator, baseIndex: roundActivityBase, into: &message.toolActivities) {
+                changed = true
+            }
+            return changed
+        }
+    }
+
+    private static func syncStreamingToolActivities(
+        from accumulator: ToolCallAccumulator,
+        baseIndex: Int,
+        into activities: inout [ToolActivity]
+    ) -> Bool {
+        let streamedCalls = accumulator.build()
+        var changed = false
+        for (offset, call) in streamedCalls.enumerated() {
+            let actIdx = baseIndex + offset
+            var candidate = ToolExecutor.initialActivity(for: call)
+            if activities.indices.contains(actIdx) {
+                let existing = activities[actIdx]
+                let shouldRefreshSummary = candidate.kind != .python && !candidate.inputSummary.isEmpty && existing.inputSummary != candidate.inputSummary
+                if existing.kind != candidate.kind || existing.label != candidate.label || shouldRefreshSummary || !existing.status.isRunning {
+                    candidate.id = existing.id
+                    activities[actIdx] = candidate
+                    changed = true
+                }
+            } else {
+                activities.append(uniqueInitialActivity(for: call))
+                changed = true
+            }
+        }
+        return changed
+    }
+
+    private static func finalizeInitialToolActivities(
+        for calls: [APIToolCall],
+        baseIndex: Int,
+        into activities: inout [ToolActivity]
+    ) {
+        let targetCount = baseIndex + calls.count
+        if activities.count > targetCount {
+            activities.removeSubrange(targetCount...)
+        }
+        for (offset, call) in calls.enumerated() {
+            let actIdx = baseIndex + offset
+            var activity = ToolExecutor.initialActivity(for: call)
+            if activities.indices.contains(actIdx) {
+                activity.id = activities[actIdx].id
+                activities[actIdx] = activity
+            } else {
+                activities.append(uniqueInitialActivity(for: call))
+            }
+        }
+    }
+
+    private static func settleRunningToolActivities(in message: inout ChatMessage, reason: String) {
+        for actIdx in message.toolActivities.indices where message.toolActivities[actIdx].status.isRunning {
+            message.toolActivities[actIdx].status = .failed(reason)
+        }
+        message.streamingPhase = .idle
     }
 
     private static func uniqueInitialActivity(for call: APIToolCall) -> ToolActivity {

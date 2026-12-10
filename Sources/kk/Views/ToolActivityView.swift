@@ -5,6 +5,7 @@ import SwiftUI
 struct ToolActivityView: View {
     let activities: [ToolActivity]
     @State private var expanded = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var activeActivity: ToolActivity? {
         activities.last(where: { $0.status.isRunning })
@@ -62,21 +63,40 @@ struct ToolActivityView: View {
             Button {
                 expanded.toggle()
             } label: {
-                HStack(spacing: 6) {
-                    if isRunning {
+                if let active = activeActivity {
+                    HStack(spacing: 6) {
                         ThinkingGlyph().frame(width: 20, height: 14)
-                    } else {
+                        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: reduceMotion)) { timeline in
+                            let pulse: Double = reduceMotion
+                                ? 0.9
+                                : 0.55 + 0.45 * (0.5 + 0.5 * sin(timeline.date.timeIntervalSinceReferenceDate * 3.0))
+                            HStack(spacing: 6) {
+                                Image(systemName: active.activeSymbol)
+                                    .font(.system(size: 11, weight: .medium))
+                                Text(summaryLabel)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .lineLimit(1)
+                                Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                                    .font(.system(size: 10, weight: .medium))
+                            }
+                            .opacity(pulse)
+                        }
+                    }
+                    .foregroundStyle(.secondary)
+                    .contentShape(Rectangle())
+                } else {
+                    HStack(spacing: 6) {
                         Image(systemName: summarySymbol)
                             .font(.system(size: 11, weight: .medium))
+                        Text(summaryLabel)
+                            .lineLimit(1)
+                        Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 10, weight: .medium))
                     }
-                    Text(summaryLabel)
-                        .lineLimit(1)
-                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 10, weight: .medium))
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .contentShape(Rectangle())
                 }
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityValue(expanded ? "Expanded" : "Collapsed")
@@ -119,6 +139,10 @@ private struct ToolActivityRow: View {
                         .padding(8)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6))
+                } else if activity.status.isRunning {
+                    Text("Preparing code…")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
                 }
                 if !activity.outputSummary.isEmpty {
                     Text(activity.outputSummary)

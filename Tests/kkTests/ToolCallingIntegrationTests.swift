@@ -263,11 +263,177 @@ final class ToolCallingIntegrationTests: XCTestCase {
     }
 
     @MainActor
+    func testStreamingToolCallUpdatesActivityBeforeStreamEndsAndShowsAnalyzingBetweenRounds() async throws {
+        StreamingToolPhaseProtocol.reset()
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StreamingToolPhaseProtocol.self]
+        let session = URLSession(configuration: config)
+        defer {
+            session.invalidateAndCancel()
+            StreamingToolPhaseProtocol.reset()
+        }
+
+        let prefs = Preferences(defaults: UserDefaults(suiteName: UUID().uuidString)!)
+        prefs.baseURL = "https://stream-phase.example.test/v1"
+        prefs.model = "test-model"
+
+        let chat = ChatController(
+            preferences: prefs,
+            keychain: TestKeychain(),
+            captureService: ScreenCaptureService(permissionCheck: { false }),
+            apiClient: OpenAICompatibleClient(session: session),
+            toolExecutor: ToolExecutor(webService: WebSearchService(session: session), pythonSession: PythonSession())
+        )
+        defer { chat.reset() }
+
+        chat.prompt = "Run two python steps"
+        chat.submit()
+
+        // 1. Partial content followed by first chunk of a streaming python tool call (stream still open).
+        try await waitUntil {
+            guard let msg = chat.messages.last(where: { $0.role == .assistant }) else { return false }
+            return !msg.content.isEmpty && msg.toolActivities.count == 1 && msg.toolActivities[0].status.isRunning
+        }
+        let duringFirstStream = try XCTUnwrap(chat.messages.last(where: { $0.role == .assistant }))
+        XCTAssertEqual(duringFirstStream.streamingPhase, .runningTool)
+        XCTAssertEqual(duringFirstStream.toolActivities[0].kind, .python)
+        XCTAssertEqual(
+            AssistantLiveActivity.resolve(message: duringFirstStream, isStreaming: true, showThinking: true, streamStalled: false),
+            AssistantLiveActivity(icon: "terminal", label: "Running Python…")
+        )
+
+        // 2. First python call completes and round 2 pauses before emitting tokens -> Analyzing…
+        try await waitUntil {
+            guard let msg = chat.messages.last(where: { $0.role == .assistant }) else { return false }
+            return msg.toolActivities.count == 1 && msg.toolActivities[0].status == .completed && msg.streamingPhase == .analyzing
+        }
+        let betweenRounds = try XCTUnwrap(chat.messages.last(where: { $0.role == .assistant }))
+        XCTAssertEqual(
+            AssistantLiveActivity.resolve(message: betweenRounds, isStreaming: true, showThinking: true, streamStalled: false),
+            AssistantLiveActivity(icon: "sparkles", label: "Analyzing…")
+        )
+
+        // 3. Round 2 starts streaming a second python tool call -> immediately registers a 2nd running activity.
+        try await waitUntil {
+            guard let msg = chat.messages.last(where: { $0.role == .assistant }) else { return false }
+            return msg.toolActivities.count == 2 && msg.toolActivities[1].status.isRunning
+        }
+        let duringSecondTool = try XCTUnwrap(chat.messages.last(where: { $0.role == .assistant }))
+        XCTAssertEqual(duringSecondTool.toolActivities[0].status, .completed)
+        XCTAssertEqual(duringSecondTool.toolActivities[1].kind, .python)
+        XCTAssertEqual(
+            AssistantLiveActivity.resolve(message: duringSecondTool, isStreaming: true, showThinking: true, streamStalled: false),
+            AssistantLiveActivity(icon: "terminal", label: "Running Python…")
+        )
+
+        // 4. Completion settles phase and clears the live indicator.
+        try await waitUntil { !chat.isStreaming }
+        let finalAssistant = try XCTUnwrap(chat.messages.last(where: { $0.role == .assistant }))
+        XCTAssertTrue(finalAssistant.isComplete)
+        XCTAssertEqual(finalAssistant.streamingPhase, .idle)
+        XCTAssertEqual(finalAssistant.toolActivities.count, 2)
+        XCTAssertTrue(finalAssistant.toolActivities.allSatisfy { $0.status == .completed })
+        XCTAssertNil(AssistantLiveActivity.resolve(message: finalAssistant, isStreaming: false, showThinking: true, streamStalled: true))
+    }
+
+    func testAssistantLiveActivityResolutionStates() {
+        var msg = ChatMessage(role: .assistant, content: "Let me check that.")
+        msg.streamingPhase = .writing
+        XCTAssertNil(AssistantLiveActivity.resolve(message: msg, isStreaming: true, showThinking: true, streamStalled: false))
+        XCTAssertEqual(
+            AssistantLiveActivity.resolve(message: msg, isStreaming: true, showThinking: true, streamStalled: true),
+            AssistantLiveActivity(icon: "sparkles", label: "Thinking…")
+        )
+
+        msg.toolActivities = [ToolActivity(id: "1", kind: .webSearch, label: "Web search", inputSummary: "", status: .running)]
+        XCTAssertEqual(
+            AssistantLiveActivity.resolve(message: msg, isStreaming: true, showThinking: true, streamStalled: false),
+            AssistantLiveActivity(icon: "magnifyingglass", label: "Searching the web…")
+        )
+
+        msg.toolActivities[0].status = .completed
+        msg.streamingPhase = .analyzing
+        XCTAssertEqual(
+            AssistantLiveActivity.resolve(message: msg, isStreaming: true, showThinking: true, streamStalled: false),
+            AssistantLiveActivity(icon: "sparkles", label: "Analyzing…")
+        )
+
+        // When content is still empty and a tool is actively running, ToolActivityView itself shows it.
+        var emptyWithRunningTool = ChatMessage(role: .assistant, content: "")
+        emptyWithRunningTool.streamingPhase = .runningTool
+        emptyWithRunningTool.toolActivities = [ToolActivity(id: "2", kind: .python, label: "Python", inputSummary: "", status: .running)]
+        XCTAssertNil(AssistantLiveActivity.resolve(message: emptyWithRunningTool, isStreaming: true, showThinking: true, streamStalled: false))
+
+        // Once that tool completes before any content arrives, show Analyzing… underneath it.
+        emptyWithRunningTool.toolActivities[0].status = .completed
+        emptyWithRunningTool.streamingPhase = .analyzing
+        XCTAssertEqual(
+            AssistantLiveActivity.resolve(message: emptyWithRunningTool, isStreaming: true, showThinking: true, streamStalled: false),
+            AssistantLiveActivity(icon: "sparkles", label: "Analyzing…")
+        )
+    }
+
+    @MainActor
     private func waitUntil(_ condition: () -> Bool) async throws {
         let deadline = ContinuousClock.now.advanced(by: .seconds(5))
         while !condition() && ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(20))
         }
         XCTAssertTrue(condition())
+    }
+}
+
+private final class StreamingToolPhaseProtocol: URLProtocol, @unchecked Sendable {
+    nonisolated(unsafe) static var callCount = 0
+    private static let lock = NSLock()
+    private var scheduled: [DispatchWorkItem] = []
+
+    static func reset() {
+        lock.lock()
+        callCount = 0
+        lock.unlock()
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        Self.lock.lock()
+        Self.callCount += 1
+        let round = Self.callCount
+        Self.lock.unlock()
+
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "text/event-stream"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+
+        func emit(_ text: String, after delay: TimeInterval, finish: Bool = false) {
+            let item = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.client?.urlProtocol(self, didLoad: Data(text.utf8))
+                if finish {
+                    self.client?.urlProtocolDidFinishLoading(self)
+                }
+            }
+            scheduled.append(item)
+            DispatchQueue.global().asyncAfter(deadline: .now() + delay, execute: item)
+        }
+
+        switch round {
+        case 1:
+            emit("data: {\"choices\":[{\"delta\":{\"content\":\"Let me check with Python.\"}}]}\n\n", after: 0.01)
+            emit("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_p1\",\"type\":\"function\",\"function\":{\"name\":\"python\",\"arguments\":\"{\\\"code\\\":\\\"import time; \"}}]}}]}\n\n", after: 0.04)
+            emit("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"time.sleep(0.15); 2 + 2\\\"}\"}}]}}]}\n\ndata: [DONE]\n\n", after: 0.30, finish: true)
+        case 2:
+            // Pause briefly so the test observes `.analyzing` after round 1 completes.
+            emit("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_p2\",\"type\":\"function\",\"function\":{\"name\":\"python\",\"arguments\":\"{\\\"code\\\":\"}}]}}]}\n\n", after: 0.25)
+            emit("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"3 + 3\\\"}\"}}]}}]}\n\ndata: [DONE]\n\n", after: 0.50, finish: true)
+        default:
+            emit("data: {\"choices\":[{\"delta\":{\"content\":\"All done: 4 and 6.\"}}]}\n\ndata: [DONE]\n\n", after: 0.05, finish: true)
+        }
+    }
+
+    override func stopLoading() {
+        scheduled.forEach { $0.cancel() }
+        scheduled.removeAll()
     }
 }

@@ -39,10 +39,23 @@ struct ToolActivity: Identifiable, Equatable, Sendable {
 
     var activeLabel: String {
         switch kind {
-        case .webSearch: "Searching “\(inputSummary)”…"
-        case .webBrowse: "Reading \(displayHost(for: inputSummary))…"
-        case .python: "Running Python…"
-        case .unknown: "Running \(label)…"
+        case .webSearch:
+            inputSummary.isEmpty ? "Searching the web…" : "Searching “\(inputSummary)”…"
+        case .webBrowse:
+            inputSummary.isEmpty ? "Reading page…" : "Reading \(displayHost(for: inputSummary))…"
+        case .python:
+            "Running Python…"
+        case .unknown:
+            "Running \(label)…"
+        }
+    }
+
+    var activeSymbol: String {
+        switch kind {
+        case .webSearch: "magnifyingglass"
+        case .webBrowse: "globe"
+        case .python: "terminal"
+        case .unknown: "wrench.and.screwdriver"
         }
     }
 
@@ -50,9 +63,12 @@ struct ToolActivity: Identifiable, Equatable, Sendable {
         switch kind {
         case .webSearch:
             let count = sources.count
+            if inputSummary.isEmpty {
+                return count == 0 ? "Searched the web" : "Searched the web (\(count) \(count == 1 ? "result" : "results"))"
+            }
             return count == 0 ? "Searched “\(inputSummary)”" : "Searched “\(inputSummary)” (\(count) \(count == 1 ? "result" : "results"))"
         case .webBrowse:
-            return "Read \(displayHost(for: inputSummary))"
+            return inputSummary.isEmpty ? "Read page" : "Read \(displayHost(for: inputSummary))"
         case .python:
             return "Ran Python"
         case .unknown:

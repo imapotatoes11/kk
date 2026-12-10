@@ -280,4 +280,40 @@ final class PythonInterpreterTests: XCTestCase {
         let after = await session.execute("keep")
         XCTAssertEqual(after.result, "7")
     }
+
+    func testSleepMatchesWallClockDurationAndHandlesEdgeCases() {
+        let hostStart = Date()
+        let res = PythonRuntime(timeout: 5).execute("""
+        import time
+        t0 = time.time()
+        m0 = time.monotonic()
+        time.sleep(1.5)
+        (round(time.time() - t0, 3), round(time.monotonic() - m0, 3))
+        """)
+        let hostElapsed = Date().timeIntervalSince(hostStart)
+        XCTAssertNil(res.error, String(describing: res.error))
+        XCTAssertGreaterThanOrEqual(hostElapsed, 1.45)
+        XCTAssertLessThan(hostElapsed, 2.3)
+
+        let parsed = res.result?
+            .trimmingCharacters(in: CharacterSet(charactersIn: "()"))
+            .split(separator: ",")
+            .compactMap { Double($0.trimmingCharacters(in: .whitespaces)) } ?? []
+        XCTAssertEqual(parsed.count, 2, "Unexpected result: \(String(describing: res.result))")
+        if parsed.count == 2 {
+            XCTAssertGreaterThanOrEqual(parsed[0], 1.45)
+            XCTAssertLessThan(parsed[0], 2.3)
+            XCTAssertGreaterThanOrEqual(parsed[1], 1.45)
+            XCTAssertLessThan(parsed[1], 2.3)
+        }
+
+        XCTAssertNil(run("import time\ntime.sleep(0)").error)
+        XCTAssertTrue(run("import time\ntime.sleep(-0.5)").error?.contains("ValueError") == true)
+        XCTAssertTrue(run("import time\ntime.sleep(float('nan'))").error?.contains("ValueError") == true)
+
+        let infStart = Date()
+        let infRes = PythonRuntime(timeout: 0.3).execute("import time\ntime.sleep(float('inf'))")
+        XCTAssertTrue(infRes.error?.contains("TimeoutError") == true, String(describing: infRes.error))
+        XCTAssertLessThan(Date().timeIntervalSince(infStart), 1.5)
+    }
 }

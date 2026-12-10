@@ -131,17 +131,28 @@ enum PythonStdlib {
             return .string(strftimeFormat("%a %b %e %H:%M:%S %Y", date: Date(timeIntervalSince1970: ts), timeZone: .current))
         }
         fn("sleep") { rt, args, _ in
-            guard let secs = args.first?.asDouble, secs >= 0 else {
+            guard let secs = args.first?.asDouble, !secs.isNaN, secs >= 0 else {
                 throw PyRuntimeError.exception("ValueError", "sleep length must be non-negative")
             }
-            // Sleep in short slices bounded by the run's deadline so the timeout and Stop
-            // still apply; each call is also capped at one second.
-            var remaining = min(secs, 1.0)
-            while remaining > 0 {
+            if secs == 0 {
                 try rt.checkInterrupts()
-                let slice = min(remaining, 0.05, max(rt.remainingTime, 0.001))
+                return .none
+            }
+            // Sleep against a monotonic wall-clock target in short slices bounded by the
+            // run's deadline so time.sleep(n) matches wall-clock time while timeout and
+            // Stop remain responsive.
+            let target = secs.isFinite ? (ProcessInfo.processInfo.systemUptime + secs) : Double.infinity
+            while true {
+                try rt.checkInterrupts()
+                let remaining = target - ProcessInfo.processInfo.systemUptime
+                if remaining <= 0 { break }
+                let budget = rt.remainingTime
+                if budget <= 0 {
+                    try rt.checkInterrupts()
+                    break
+                }
+                let slice = min(remaining, 0.05, max(budget, 0.001))
                 Thread.sleep(forTimeInterval: slice)
-                remaining -= slice
             }
             try rt.checkInterrupts()
             return .none
