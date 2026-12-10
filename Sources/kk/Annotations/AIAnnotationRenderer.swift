@@ -9,13 +9,13 @@ enum AIAnnotationRenderer {
         /// Multiplies line widths and text sizes: 1 for a display in points, more for pixels.
         var scale: CGFloat = 1
         var showIDs = false
-        var highlighted: String?
+        var highlighted: Set<String> = []
         /// Multiplies label and badge text (the user's text size setting).
         var textScale: CGFloat = 1
         /// Stroke width in points before `scale`.
         var lineWidth: CGFloat = 3
 
-        init(scale: CGFloat = 1, showIDs: Bool = false, highlighted: String? = nil, markStyle: ScreenMarkStyle = ScreenMarkStyle()) {
+        init(scale: CGFloat = 1, showIDs: Bool = false, highlighted: Set<String> = [], markStyle: ScreenMarkStyle = ScreenMarkStyle()) {
             self.scale = scale
             self.showIDs = showIDs
             self.highlighted = highlighted
@@ -194,7 +194,7 @@ enum AIAnnotationRenderer {
         let scale = style.scale
         let line = style.lineWidth * scale
         let color = mark.color.cgColor
-        let highlighted = style.highlighted == mark.id
+        let highlighted = style.highlighted.contains(mark.id)
         let path = CGMutablePath()
         var fill: CGPath?
         var arrowHead: CGPath?

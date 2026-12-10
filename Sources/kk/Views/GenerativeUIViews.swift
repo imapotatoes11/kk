@@ -5,7 +5,7 @@ import SwiftUI
 /// A ```kk-ui widget in an answer: a progress card while it streams (partial HTML never runs),
 /// then the live widget with controls to reload it, view its source, or copy it.
 struct GenerativeUIBlockView: View {
-    let configuration: MarkdownCodeBlockStyleConfiguration
+    let code: String
     @ObservedObject var store: MermaidRepairStore
     @ObservedObject private var registry = GenerativeUIRegistry.shared
     @Environment(\.colorScheme) private var colorScheme
@@ -21,8 +21,8 @@ struct GenerativeUIBlockView: View {
     @State private var terminated = false
     @State private var copied = false
 
-    private var html: String { MermaidExtractor.key(configuration.code) }
-    private var status: MermaidRepairStore.Status? { store.status(for: configuration.code) }
+    private var html: String { MermaidExtractor.key(code) }
+    private var status: MermaidRepairStore.Status? { store.status(for: code) }
     private var theme: GenerativeUI.Theme { GenerativeUI.Theme(isDark: colorScheme == .dark, accent: accent, textSize: textSize) }
 
     var body: some View {
@@ -163,7 +163,7 @@ struct GenerativeUIBlockView: View {
                 Button("Fix") {
                     let error = errorMessage ?? ""
                     errorMessage = nil
-                    repair(configuration.code, error)
+                    repair(code, error)
                 }
                 .buttonStyle(.link)
                 .font(.system(size: 11))

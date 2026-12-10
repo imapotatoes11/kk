@@ -4,12 +4,12 @@ import SwiftUI
 /// Display math that still can't render after compatibility fixes: its source, with progress
 /// while the model fixes it, or a notice and a Fix button once the answer has finished.
 struct MathFailureView: View {
-    let configuration: MarkdownCodeBlockStyleConfiguration
+    let code: String
     @ObservedObject var store: MathRepairStore
     @Environment(\.kkMarkdownStreaming) private var isStreaming
     @Environment(\.kkRepairEquation) private var repair
 
-    private var status: MathRepairStore.Status? { store.status(for: configuration.code) }
+    private var status: MathRepairStore.Status? { store.status(for: code) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -22,7 +22,7 @@ struct MathFailureView: View {
             } else if !isStreaming {
                 notice
             }
-            CodeBlockView(code: configuration.code, language: "latex")
+            CodeBlockView(code: code, language: "latex")
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -35,7 +35,7 @@ struct MathFailureView: View {
                 .help(failureMessage)
                 .accessibilityHint(failureMessage)
             if let repair {
-                Button(status == nil ? "Fix" : "Try Again") { repair(configuration.code) }
+                Button(status == nil ? "Fix" : "Try Again") { repair(code) }
                     .buttonStyle(.link)
                     .font(.system(size: 12))
                     .help("Ask your model to correct this equation")
@@ -45,6 +45,6 @@ struct MathFailureView: View {
 
     private var failureMessage: String {
         if case .failed(let message) = status { return message }
-        return LaTeXCompatibility.error(in: configuration.code) ?? "This equation uses LaTeX that kk can't draw."
+        return LaTeXCompatibility.error(in: code) ?? "This equation uses LaTeX that kk can't draw."
     }
 }

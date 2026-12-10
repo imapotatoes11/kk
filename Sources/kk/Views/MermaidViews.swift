@@ -6,12 +6,13 @@ import WebKit
 /// Renders ```mermaid fences as diagrams and every other code block with syntax highlighting.
 struct KKCodeBlockStyle: MarkdownCodeBlockStyle {
     func makeBody(configuration: Configuration) -> some View {
-        KKCodeBlock(configuration: configuration)
+        KKCodeBlock(code: configuration.code, language: configuration.language)
     }
 }
 
-private struct KKCodeBlock: View {
-    let configuration: MarkdownCodeBlockStyleConfiguration
+struct KKCodeBlock: View {
+    let code: String
+    let language: String?
     @Environment(\.kkRenderDiagrams) private var renderDiagrams
     @Environment(\.kkMermaidRepairs) private var repairs
     @Environment(\.kkMathRepairs) private var mathRepairs
@@ -19,25 +20,25 @@ private struct KKCodeBlock: View {
     @Environment(\.kkWidgetRepairs) private var widgetRepairs
     @Environment(\.kkScreenAnnotations) private var screenAnnotations
 
-    private var language: String { configuration.language?.lowercased() ?? "" }
+    private var normalizedLanguage: String { language?.lowercased() ?? "" }
 
     var body: some View {
-        if renderDiagrams, language == "mermaid" {
-            MermaidBlockView(configuration: configuration, store: repairs ?? .empty)
-        } else if configuration.language == MathMarkdown.failureLanguage {
-            MathFailureView(configuration: configuration, store: mathRepairs ?? .empty)
-        } else if generativeUI, language == GenerativeUI.language {
-            GenerativeUIBlockView(configuration: configuration, store: widgetRepairs ?? .empty)
-        } else if let screenAnnotations, language == AIAnnotationParser.language {
-            ScreenAnnotationCard(configuration: configuration, store: screenAnnotations)
+        if renderDiagrams, normalizedLanguage == "mermaid" {
+            MermaidBlockView(code: code, store: repairs ?? .empty)
+        } else if language == MathMarkdown.failureLanguage {
+            MathFailureView(code: code, store: mathRepairs ?? .empty)
+        } else if generativeUI, normalizedLanguage == GenerativeUI.language {
+            GenerativeUIBlockView(code: code, store: widgetRepairs ?? .empty)
+        } else if let screenAnnotations, normalizedLanguage == AIAnnotationParser.language {
+            ScreenAnnotationCard(code: code, store: screenAnnotations)
         } else {
-            CodeBlockView(code: configuration.code, language: configuration.language)
+            CodeBlockView(code: code, language: language)
         }
     }
 }
 
 struct MermaidBlockView: View {
-    let configuration: MarkdownCodeBlockStyleConfiguration
+    let code: String
     @ObservedObject var store: MermaidRepairStore
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.kkMarkdownStreaming) private var isStreaming
@@ -88,9 +89,9 @@ struct MermaidBlockView: View {
         let enabled: Bool
     }
 
-    private var key: String { MermaidExtractor.key(configuration.code) }
+    private var key: String { MermaidExtractor.key(code) }
     private var theme: MermaidTheme { MermaidTheme(isDark: colorScheme == .dark, accent: accent) }
-    private var status: MermaidRepairStore.Status? { store.status(for: configuration.code) }
+    private var status: MermaidRepairStore.Status? { store.status(for: code) }
     private var canRender: Bool { !isStreaming && status == nil }
     private var result: MermaidRenderResult? { rendered?.key == key ? rendered?.result : nil }
 
@@ -100,7 +101,7 @@ struct MermaidBlockView: View {
         .task(id: RenderRequest(key: key, theme: theme, enabled: canRender)) {
             guard canRender else { return }
             let requested = key
-            let output = await MermaidRenderer.shared.render(configuration.code, theme: theme)
+            let output = await MermaidRenderer.shared.render(code, theme: theme)
             guard !Task.isCancelled else { return }
             rendered = Rendered(key: requested, result: output)
         }
@@ -139,7 +140,7 @@ struct MermaidBlockView: View {
         // Clicking the diagram enlarges it; the source stays selectable instead.
         .gesture(TapGesture().onEnded { expanded = true }, isEnabled: !showSource)
         .popover(isPresented: $expanded, arrowEdge: .top) {
-            MermaidExpandedView(svg: svg, size: size, source: configuration.code)
+            MermaidExpandedView(svg: svg, size: size, source: code)
         }
         .contextMenu {
             Button("Copy Image") { copyImage() }
@@ -278,7 +279,7 @@ struct MermaidBlockView: View {
                 .foregroundStyle(.secondary)
                 .help(message)
                 .accessibilityHint(message)
-            CodeBlockView(code: configuration.code, language: "mermaid")
+            CodeBlockView(code: code, language: "mermaid")
         }
     }
 

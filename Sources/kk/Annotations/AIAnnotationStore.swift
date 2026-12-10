@@ -30,6 +30,14 @@ final class AIAnnotationStore: ObservableObject {
         var codes: Set<String>
     }
 
+    struct LinkHover: Equatable {
+        let messageID: UUID
+        let linkKey: String
+        let markIDs: [String]
+        /// The hovered text snippet's frame in AppKit screen coordinates (bottom-left origin).
+        let sourceRect: CGRect
+    }
+
     @Published private(set) var entries: [UUID: Entry] = [:]
     /// The answer whose marks are on screen.
     @Published private(set) var visibleMessageID: UUID?
@@ -37,18 +45,55 @@ final class AIAnnotationStore: ObservableObject {
     @Published var occluded = false
     /// Why marks couldn't be shown, or a caution about them.
     @Published var notice: String?
-    /// The mark to emphasize on screen, such as while hovering its chip.
-    @Published var highlightedID: String?
+    /// The marks currently emphasized on screen (from chip hover or inline link hover).
+    @Published private(set) var highlightedIDs: Set<String> = []
+    /// The currently hovered inline annotation link, if any.
+    @Published private(set) var hoveredLink: LinkHover?
     /// Color, text size, and line weight from Settings.
     @Published var markStyle = ScreenMarkStyle()
+    private var chipHighlightID: String?
     private var coloredCache: [UUID: (key: String, marks: [AIAnnotation])] = [:]
+
+    var highlightedID: String? {
+        chipHighlightID ?? (highlightedIDs.count == 1 ? highlightedIDs.first : nil)
+    }
+
+    func isHighlighted(_ id: String) -> Bool {
+        highlightedIDs.contains(id)
+    }
 
     var onShow: ((UUID) -> Void)?
     var onHide: (() -> Void)?
     var onPeek: (() -> Void)?
-    var onHighlight: ((String?) -> Void)?
+    var onHighlight: ((Set<String>) -> Void)?
+    var onLinkHover: ((LinkHover?) -> Void)?
 
     static let empty = AIAnnotationStore()
+
+    /// Resolves requested mark IDs against an answer's marks (in display colors).
+    func resolveMarks(for ids: [String], in messageID: UUID?) -> (messageID: UUID, marks: [AIAnnotation])? {
+        let entry: Entry? = {
+            if let messageID { return entries[messageID] }
+            if let visibleMessageID { return entries[visibleMessageID] }
+            return entries.count == 1 ? entries.values.first : nil
+        }()
+        guard let entry else { return nil }
+        let colored = displayMarks(entry)
+        var seen: Set<String> = []
+        var matched: [AIAnnotation] = []
+        for raw in ids {
+            let needle = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !needle.isEmpty else { continue }
+            let found = colored.first { $0.id == needle }
+                ?? colored.first { $0.id.caseInsensitiveCompare(needle) == .orderedSame }
+                ?? Int(needle).flatMap { step in colored.first { $0.step == step } }
+            if let found, seen.insert(found.id).inserted {
+                matched.append(found)
+            }
+        }
+        guard !matched.isEmpty else { return nil }
+        return (entry.messageID, matched)
+    }
 
     /// The entry's marks in the colors they're drawn in. Dynamic colors depend on the capture
     /// under each mark, so the overlay, preview, check image, and chips all agree.
@@ -103,20 +148,54 @@ final class AIAnnotationStore: ObservableObject {
     func peek() { onPeek?() }
 
     func highlight(_ id: String?) {
-        guard highlightedID != id else { return }
-        highlightedID = id
-        onHighlight?(id)
+        guard chipHighlightID != id else { return }
+        chipHighlightID = id
+        syncHighlights()
+    }
+
+    func setLinkHover(_ hover: LinkHover?) {
+        guard hoveredLink != hover else { return }
+        hoveredLink = hover
+        syncHighlights()
+        onLinkHover?(hover)
+    }
+
+    func clearLinkHover(linkKey: String? = nil) {
+        guard let current = hoveredLink else { return }
+        if let linkKey, current.linkKey != linkKey { return }
+        setLinkHover(nil)
+    }
+
+    private func syncHighlights() {
+        var next: Set<String> = []
+        if let chipHighlightID { next.insert(chipHighlightID) }
+        if let hover = hoveredLink, hover.messageID == visibleMessageID {
+            next.formUnion(hover.markIDs)
+        }
+        if highlightedIDs != next {
+            highlightedIDs = next
+            onHighlight?(next)
+        }
     }
 
     /// Called by the controller once marks are on screen.
     func markVisible(_ messageID: UUID?) {
         if visibleMessageID != messageID { visibleMessageID = messageID }
+        syncHighlights()
     }
 
     func markHidden() {
         if visibleMessageID != nil { visibleMessageID = nil }
         if occluded { occluded = false }
-        if highlightedID != nil { highlightedID = nil }
+        chipHighlightID = nil
+        if hoveredLink != nil {
+            hoveredLink = nil
+            onLinkHover?(nil)
+        }
+        if !highlightedIDs.isEmpty {
+            highlightedIDs = []
+            onHighlight?([])
+        }
     }
 
     func reset() {

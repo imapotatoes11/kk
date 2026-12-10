@@ -8,6 +8,7 @@ struct ResponseView: View {
     let markdown: String
     let isStreaming: Bool
     var textSize: CGFloat = 14
+    var messageID: UUID? = nil
 
     private var renderedMarkdown: String {
         // Rewrite LaTeX SwiftMath can't parse, and show math that still fails as its source.
@@ -18,13 +19,12 @@ struct ResponseView: View {
     var body: some View {
         Group {
             if isStreaming {
-                StreamingResponse(markdown: renderedMarkdown)
+                StreamingResponse(markdown: renderedMarkdown, textSize: textSize, messageID: messageID)
             } else {
                 // A completed answer must not depend on an already-finished update stream.
                 // This also gives reference links, tables and math a final full parse.
                 MarkdownReader(renderedMarkdown) { result in
-                    MarkdownView(result)
-                        .foregroundColor(colorScheme == .dark ? .white : .primary)
+                    KKMarkdownDocumentView(parseResult: result, textSize: textSize, messageID: messageID)
                 }
             }
         }
@@ -72,20 +72,21 @@ private struct AnswerFonts: MarkdownFontGroup {
 }
 
 private struct StreamingResponse: View {
-    @Environment(\.colorScheme) private var colorScheme
     let markdown: String
+    let textSize: CGFloat
+    let messageID: UUID?
     @State private var source: StreamingMarkdownSource
 
-    init(markdown: String) {
+    init(markdown: String, textSize: CGFloat, messageID: UUID?) {
         self.markdown = markdown
+        self.textSize = textSize
+        self.messageID = messageID
         _source = State(initialValue: StreamingMarkdownSource(markdown))
     }
 
     var body: some View {
         StreamingMarkdownReader(source) { parseResult in
-            MarkdownView(parseResult)
-                .foregroundStyle(colorScheme == .dark ? Color.white : Color.primary)
-                .foregroundColor(colorScheme == .dark ? .white : .primary)
+            KKMarkdownDocumentView(parseResult: parseResult, textSize: textSize, messageID: messageID)
         }
         .onChange(of: markdown) { _, value in
             source.text = value

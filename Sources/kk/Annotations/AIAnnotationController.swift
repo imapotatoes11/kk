@@ -10,6 +10,9 @@ final class AIAnnotationController {
     private weak var panelController: PanelController?
     private let placementCapture: @Sendable (CGDirectDisplayID?) async throws -> CGImage
     private var overlays: [(panel: NSPanel, view: AIAnnotationOverlayView)] = []
+    private var connectorOverlays: [(screen: NSScreen, panel: NSPanel, view: AIAnnotationConnectorOverlayView)] = []
+    private var displayedMarks: [(mark: AIAnnotation, displayFrame: CGRect)] = []
+    private(set) var activeConnectorArrows: [AIAnnotationConnectorArrow] = []
     private var footprints: [CGRect] = []
     private var suspended = false
     private var subscriptions: Set<AnyCancellable> = []
@@ -22,6 +25,7 @@ final class AIAnnotationController {
 
     var isVisible: Bool { !overlays.isEmpty }
     var overlayPanels: [NSPanel] { overlays.map(\.panel) }
+    var connectorPanels: [NSPanel] { connectorOverlays.map(\.panel) }
 
     init(store: AIAnnotationStore, panelController: PanelController?,
          placementCapture: @escaping @Sendable (CGDirectDisplayID?) async throws -> CGImage = { _ in throw CancellationError() }) {
@@ -31,7 +35,8 @@ final class AIAnnotationController {
         store.onShow = { [weak self] id in self?.show(id) }
         store.onHide = { [weak self] in self?.removeOverlays() }
         store.onPeek = { [weak self] in self?.peek(for: .seconds(2.5)) }
-        store.onHighlight = { [weak self] id in self?.overlays.forEach { $0.view.highlighted = id } }
+        store.onHighlight = { [weak self] ids in self?.overlays.forEach { $0.view.highlighted = ids } }
+        store.onLinkHover = { [weak self] hover in self?.updateConnector(for: hover) }
         store.$markStyle.dropFirst().removeDuplicates().receive(on: RunLoop.main).sink { [weak self] _ in
             // Redraw with the new color, text size, or line weight.
             guard let self, let id = self.shownMessageID else { return }
@@ -58,6 +63,7 @@ final class AIAnnotationController {
             guard !marks.isEmpty else { continue }
             guard let screen = Self.screen(matching: display) else { missing = true; continue }
             overlays.append(makeOverlay(marks, on: screen))
+            displayedMarks += marks.map { ($0, screen.frame) }
             footprints += AIAnnotationRenderer.footprints(marks, size: screen.frame.size, style: style).map { AIAnnotationGeometry.screenRect($0, display: screen.frame) }
         }
         let orphaned = entry.marks.contains { $0.display >= entry.displays.count }
@@ -93,7 +99,7 @@ final class AIAnnotationController {
         panel.collectionBehavior = [.fullScreenAuxiliary, .ignoresCycle, .stationary]
         panel.setAccessibilityElement(false)
         let view = AIAnnotationOverlayView(marks: marks, markStyle: store.markStyle)
-        view.highlighted = store.highlightedID
+        view.highlighted = store.highlightedIDs
         panel.contentView = view
         panel.setFrame(screen.frame, display: false)
         let animate = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
@@ -137,7 +143,10 @@ final class AIAnnotationController {
             NotificationCenter.default.publisher(for: NSWindow.didMoveNotification, object: panel)
                 .merge(with: NotificationCenter.default.publisher(for: NSWindow.didResizeNotification, object: panel))
                 .receive(on: RunLoop.main)
-                .sink { [weak self] _ in self?.scheduleOcclusionCheck() }
+                .sink { [weak self] _ in
+                    self?.store.clearLinkHover()
+                    self?.scheduleOcclusionCheck()
+                }
                 .store(in: &subscriptions)
         }
         if flagsMonitor == nil {
@@ -200,17 +209,113 @@ final class AIAnnotationController {
     func suspend() {
         suspended = true
         overlays.forEach { $0.panel.orderOut(nil) }
+        removeConnectorOverlays()
     }
 
     func resume() {
         suspended = false
         orderOverlays()
+        if let hover = store.hoveredLink {
+            updateConnector(for: hover)
+        }
+    }
+
+    private func updateConnector(for hover: AIAnnotationStore.LinkHover?) {
+        guard !suspended, let hover, isVisible, hover.messageID == shownMessageID else {
+            removeConnectorOverlays()
+            return
+        }
+        let requested = Set(hover.markIDs)
+        let targets = displayedMarks.filter { requested.contains($0.mark.id) }
+        let arrows = targets.compactMap { target in
+            AIAnnotationConnectorGeometry.arrow(
+                from: hover.sourceRect,
+                to: target.mark,
+                displayFrame: target.displayFrame,
+                markStyle: store.markStyle
+            )
+        }
+        guard !arrows.isEmpty else {
+            removeConnectorOverlays()
+            return
+        }
+        activeConnectorArrows = arrows
+        let unionBounds = arrows.reduce(into: CGRect.null) { $0 = $0.union($1.boundingRect) }
+        let screens = NSScreen.screens.filter { $0.frame.intersects(unionBounds) }
+        guard !screens.isEmpty else {
+            removeConnectorOverlays()
+            return
+        }
+
+        let connectorLevel = NSWindow.Level(rawValue: max(
+            panelController?.panel?.level.rawValue ?? NSWindow.Level.floating.rawValue,
+            NSWindow.Level.floating.rawValue
+        ) + 2)
+        let lineWidth = store.markStyle.lineWidth
+
+        // Reuse existing connector panels for matching screens to keep hover redraws instant.
+        var nextOverlays: [(screen: NSScreen, panel: NSPanel, view: AIAnnotationConnectorOverlayView)] = []
+        for screen in screens {
+            if let existing = connectorOverlays.first(where: { $0.screen == screen }) {
+                existing.panel.level = connectorLevel
+                existing.panel.setFrame(screen.frame, display: false)
+                existing.view.screenOrigin = screen.frame.origin
+                existing.view.lineWidth = lineWidth
+                existing.view.arrows = arrows
+                existing.panel.orderFrontRegardless()
+                nextOverlays.append(existing)
+            } else {
+                let panel = NSPanel(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+                panel.isOpaque = false
+                panel.backgroundColor = .clear
+                panel.hasShadow = false
+                panel.ignoresMouseEvents = true
+                panel.hidesOnDeactivate = false
+                panel.isReleasedWhenClosed = false
+                panel.level = connectorLevel
+                panel.collectionBehavior = [.fullScreenAuxiliary, .ignoresCycle, .stationary]
+                panel.setAccessibilityElement(false)
+                let view = AIAnnotationConnectorOverlayView(frame: CGRect(origin: .zero, size: screen.frame.size))
+                view.screenOrigin = screen.frame.origin
+                view.lineWidth = lineWidth
+                view.arrows = arrows
+                panel.contentView = view
+                panel.setFrame(screen.frame, display: false)
+                let animate = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+                panel.alphaValue = animate ? 0 : 1
+                panel.orderFrontRegardless()
+                if animate {
+                    NSAnimationContext.runAnimationGroup { context in
+                        context.duration = 0.12
+                        panel.animator().alphaValue = 1
+                    }
+                }
+                nextOverlays.append((screen, panel, view))
+            }
+        }
+        let keptScreens = Set(nextOverlays.map { ObjectIdentifier($0.screen) })
+        for old in connectorOverlays where !keptScreens.contains(ObjectIdentifier(old.screen)) {
+            old.panel.orderOut(nil)
+            old.panel.close()
+        }
+        connectorOverlays = nextOverlays
+    }
+
+    private func removeConnectorOverlays() {
+        for overlay in connectorOverlays {
+            overlay.panel.orderOut(nil)
+            overlay.panel.close()
+        }
+        connectorOverlays = []
+        activeConnectorArrows = []
     }
 
     private func removeOverlays() {
+        removeConnectorOverlays()
         for overlay in overlays { overlay.panel.orderOut(nil); overlay.panel.close() }
         let wasVisible = !overlays.isEmpty
         overlays = []
+        displayedMarks = []
         footprints = []
         shownMessageID = nil
         subscriptions.removeAll()
@@ -230,7 +335,7 @@ final class AIAnnotationController {
 final class AIAnnotationOverlayView: NSView {
     let marks: [AIAnnotation]
     let markStyle: ScreenMarkStyle
-    var highlighted: String? { didSet { if oldValue != highlighted { needsDisplay = true } } }
+    var highlighted: Set<String> = [] { didSet { if oldValue != highlighted { needsDisplay = true } } }
 
     init(marks: [AIAnnotation], markStyle: ScreenMarkStyle = ScreenMarkStyle()) {
         self.marks = marks

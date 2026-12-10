@@ -321,11 +321,11 @@ enum AIAnnotationParser {
         return text
     }
 
-    /// Removes every block, complete or still streaming, for copying.
+    /// Removes every block, complete or still streaming, and unwraps inline mark links for copying.
     static func stripping(_ markdown: String) -> String {
-        guard markdown.contains(language) else { return markdown }
-        var text = markdown
-        for block in blocks(in: markdown).reversed() {
+        var text = AIAnnotationLink.strippingLinks(in: markdown)
+        guard text.contains(language) else { return text }
+        for block in blocks(in: text).reversed() {
             text.removeSubrange(fenceRange(of: block, in: text))
         }
         // An unclosed block at the end (a stopped answer).

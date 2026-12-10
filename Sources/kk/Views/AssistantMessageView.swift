@@ -138,7 +138,7 @@ struct AssistantMessageView: View {
                 ToolActivityView(activities: message.toolActivities)
             }
             if !message.content.isEmpty {
-                ResponseView(markdown: message.content, isStreaming: isStreaming, textSize: preferences.answerTextSize.points)
+                ResponseView(markdown: message.content, isStreaming: isStreaming, textSize: preferences.answerTextSize.points, messageID: message.id)
             }
             if let liveActivity {
                 PulsingActivityRow(icon: liveActivity.icon, label: liveActivity.label)

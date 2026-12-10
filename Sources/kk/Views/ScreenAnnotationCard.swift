@@ -4,15 +4,15 @@ import SwiftUI
 
 /// Stands in for a ```kk-annotate block: the marks' status and controls instead of raw JSON.
 struct ScreenAnnotationCard: View {
-    let configuration: MarkdownCodeBlockStyleConfiguration
+    let code: String
     @ObservedObject var store: AIAnnotationStore
     @Environment(\.kkMarkdownStreaming) private var isStreaming
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var previewing = false
     @State private var showJSON = false
 
-    private var entry: AIAnnotationStore.Entry? { store.entry(forCode: configuration.code) }
-    private var parsed: [AIAnnotation]? { AIAnnotationParser.parse(configuration.code) }
+    private var entry: AIAnnotationStore.Entry? { store.entry(forCode: code) }
+    private var parsed: [AIAnnotation]? { AIAnnotationParser.parse(code) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -123,7 +123,7 @@ struct ScreenAnnotationCard: View {
         }
         .padding(.horizontal, 8)
         .frame(height: 22)
-        .background(Color.primary.opacity(store.highlightedID == mark.id && visible ? 0.14 : 0.06), in: Capsule())
+        .background(Color.primary.opacity(store.isHighlighted(mark.id) && visible ? 0.14 : 0.06), in: Capsule())
         .onHover { hovering in
             guard visible else { return }
             store.highlight(hovering ? mark.id : nil)
@@ -139,7 +139,7 @@ struct ScreenAnnotationCard: View {
                 Button(showJSON ? "Hide Details" : "Details") { showJSON.toggle() }
                     .buttonStyle(.link).font(.system(size: 11))
             }
-            if showJSON { CodeBlockView(code: configuration.code, language: "json", showsHeader: false) }
+            if showJSON { CodeBlockView(code: code, language: "json", showsHeader: false) }
         }
     }
 
