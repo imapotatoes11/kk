@@ -4,7 +4,7 @@ kk is a native macOS menu-bar assistant. Press **⌘⌥K**, point out what matte
 
 [Download](https://github.com/imapotatoes11/kk/releases) · [Usage guide](docs/USAGE.md) · [Contributing](CONTRIBUTING.md) · [Report a bug](https://github.com/imapotatoes11/kk/issues)
 
-<img src="docs/screenshots/kk-screen-annotation.png" alt="kk beside a handwritten math worksheet, checking the answers and marking a missing set element list on screen" width="1200">
+<img src="docs/screenshots/kk-screen-annotation.png" alt="kk reviewing handwritten Python tests and pointing to a failing case on screen" width="1200">
 
 ## Features
 
