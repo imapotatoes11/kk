@@ -31,6 +31,7 @@ struct ChatMessage: Identifiable, Equatable, Sendable {
     var screenDisplays: [CapturedDisplay] = []
     var attachments: [Attachment] = []
     var isComplete = true
+    var isInterrupted = false
     var isInferred = false
     var previousVersions: [MessageVersion] = []
     var reasoning = ""
@@ -47,7 +48,7 @@ struct ChatMessage: Identifiable, Equatable, Sendable {
         MessageVersion(content: content, reasoning: reasoning, generationStartedAt: generationStartedAt,
             reasoningStartedAt: reasoningStartedAt, reasoningEndedAt: reasoningEndedAt,
             accumulatedThinkingDuration: accumulatedThinkingDuration, isInferred: isInferred,
-            toolActivities: toolActivities, toolTurns: toolTurns)
+            isInterrupted: isInterrupted, toolActivities: toolActivities, toolTurns: toolTurns)
     }
 
     func displayingVersion(_ index: Int?) -> ChatMessage {
@@ -61,6 +62,7 @@ struct ChatMessage: Identifiable, Equatable, Sendable {
         if version != replacement.version { previousVersions.append(version) }
         apply(replacement.version)
         isComplete = replacement.isComplete
+        isInterrupted = replacement.isInterrupted
     }
 
     private mutating func apply(_ version: MessageVersion) {
@@ -71,6 +73,7 @@ struct ChatMessage: Identifiable, Equatable, Sendable {
         reasoningEndedAt = version.reasoningEndedAt
         accumulatedThinkingDuration = version.accumulatedThinkingDuration
         isInferred = version.isInferred
+        isInterrupted = version.isInterrupted
         toolActivities = version.toolActivities
         toolTurns = version.toolTurns
         streamingPhase = .idle

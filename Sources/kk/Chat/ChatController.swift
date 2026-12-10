@@ -9,13 +9,20 @@ final class ChatController: ObservableObject {
     @Published private(set) var messages: [ChatMessage] = []
     @Published private(set) var editingMessageID: UUID?
     @Published var editedPrompt = ""
+    private struct ActiveRevision {
+        let operation: ConversationRevisionRequest
+        let startIndex: Int
+        let answerIndex: Int
+        let isSingleTurnRetry: Bool
+    }
     @Published private(set) var revisionPreview: [ChatMessage]?
     @Published private(set) var revisionProgress: String?
     @Published private(set) var revisionNotice: String?
+    @Published private var activeRevision: ActiveRevision?
     private var revisionTask: Task<Void, Never>?
     private var revisionID = UUID()
     private var failedRevision: ConversationRevisionRequest?
-    var isRevising: Bool { revisionProgress != nil }
+    var isRevising: Bool { activeRevision != nil }
     var composerDisabled: Bool { editingMessageID != nil || isRevising || isPreparingScreen }
     var visibleMessages: [ChatMessage] { revisionPreview ?? messages }
 
@@ -540,11 +547,43 @@ final class ChatController: ObservableObject {
 
     func stop() {
         if isRevising {
+            let active = activeRevision
+            let preview = revisionPreview
             cancelRevision()
+            if let active, active.isSingleTurnRetry, let preview, preview.indices.contains(active.answerIndex) {
+                var partial = preview[active.answerIndex]
+                let hasContent = !partial.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                if hasContent {
+                    Self.settleRunningToolActivities(in: &partial, reason: "Stopped")
+                    if partial.reasoningStartedAt != nil && partial.reasoningEndedAt == nil {
+                        partial.reasoningEndedAt = .now
+                    }
+                    partial.isComplete = false
+                    partial.isInterrupted = true
+                    partial.streamingPhase = .idle
+                    messages[active.answerIndex].replace(with: partial)
+                    revisionNotice = nil
+                    failedRevision = nil
+                    generationState = .completed
+                    registerStoppedScreenAnnotations(messages[active.answerIndex].id)
+                    checkAnswer(messages[active.answerIndex].id)
+                    onPrepareFollowUp?()
+                    return
+                } else {
+                    // Empty or thinking-only retry: discard it and return to the previous completed response.
+                    revisionNotice = nil
+                    failedRevision = nil
+                    generationState = .completed
+                    for message in messages where message.role == .assistant { checkAnswer(message.id) }
+                    onPrepareFollowUp?()
+                    return
+                }
+            }
             revisionNotice = "Revision cancelled. The original conversation was kept."
             failedRevision = nil
             generationState = .completed
             for message in messages where message.role == .assistant { checkAnswer(message.id) }
+            onPrepareFollowUp?()
             return
         }
         guard isStreaming else { return }
@@ -553,6 +592,9 @@ final class ChatController: ObservableObject {
         // Tool updates are ignored once the generation ID rotates, so settle spinners now.
         if let stoppedID, let index = messages.firstIndex(where: { $0.id == stoppedID }) {
             Self.settleRunningToolActivities(in: &messages[index], reason: "Stopped")
+            if !messages[index].content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                messages[index].isInterrupted = true
+            }
         }
         if let stoppedID { registerStoppedScreenAnnotations(stoppedID) }
         finishThinking()
@@ -612,7 +654,8 @@ final class ChatController: ObservableObject {
     }
 
     func beginEditing(responseID: UUID) {
-        guard !isStreaming, !composerDisabled, let index = userIndex(forResponse: responseID), messages[index + 1].isComplete else { return }
+        guard !isStreaming, !composerDisabled, let index = userIndex(forResponse: responseID),
+              messages[index + 1].isComplete || messages[index + 1].isInterrupted else { return }
         failedRevision = nil
         editedPrompt = messages[index].content
         editingMessageID = messages[index].id
@@ -635,7 +678,8 @@ final class ChatController: ObservableObject {
     }
 
     func retry(responseID: UUID) {
-        guard !isStreaming, !composerDisabled, let index = userIndex(forResponse: responseID), messages[index + 1].isComplete else { return }
+        guard !isStreaming, !composerDisabled, let index = userIndex(forResponse: responseID),
+              messages[index + 1].isComplete || messages[index + 1].isInterrupted else { return }
         startRevision(ConversationRevisionRequest(responseID: responseID, editedPrompt: nil))
     }
 
@@ -643,8 +687,26 @@ final class ChatController: ObservableObject {
         revisionID = UUID()
         revisionTask?.cancel()
         revisionTask = nil
+        activeRevision = nil
         revisionPreview = nil
         revisionProgress = nil
+    }
+
+    private static func blankRevisionAnswer(from original: ChatMessage) -> ChatMessage {
+        var answer = original
+        answer.previousVersions.append(original.version)
+        answer.content = ""
+        answer.reasoning = ""
+        answer.generationStartedAt = .now
+        answer.reasoningStartedAt = nil
+        answer.reasoningEndedAt = nil
+        answer.accumulatedThinkingDuration = 0
+        answer.toolActivities = []
+        answer.toolTurns = []
+        answer.isComplete = false
+        answer.isInterrupted = false
+        answer.streamingPhase = .waiting
+        return answer
     }
 
     private func startRevision(_ operation: ConversationRevisionRequest) {
@@ -653,6 +715,8 @@ final class ChatController: ObservableObject {
         do { _ = try configuration.validated() }
         catch { generationState = .error((error as? KKError) ?? .invalidBaseURL); return }
         let original = messages
+        let startAnswerIndex = start + 1
+        let isSingleTurnRetry = operation.editedPrompt == nil && startAnswerIndex == original.count - 1
         // Pause diagram repair before taking over these messages. A late repair must not
         // overwrite a revision or mutate the source branch during the transaction.
         for message in original {
@@ -670,8 +734,22 @@ final class ChatController: ObservableObject {
         let id = UUID()
         revisionID = id
         revisionNotice = nil
-        revisionProgress = "Revising answer…"
-        revisionPreview = original
+        activeRevision = ActiveRevision(
+            operation: operation,
+            startIndex: start,
+            answerIndex: startAnswerIndex,
+            isSingleTurnRetry: isSingleTurnRetry
+        )
+        revisionProgress = isSingleTurnRetry ? nil : "Revising answer…"
+        var initialPreview = original
+        if let prompt = operation.editedPrompt {
+            var replacement = initialPreview[start]
+            replacement.content = prompt
+            replacement.isInferred = false
+            initialPreview[start].replace(with: replacement)
+        }
+        initialPreview[startAnswerIndex] = Self.blankRevisionAnswer(from: original[startAnswerIndex])
+        revisionPreview = initialPreview
         generationState = .streaming
         revisionTask = Task { [weak self, apiClient] in
             guard let self else { return }
@@ -702,11 +780,13 @@ final class ChatController: ObservableObject {
                     }
                     guard self.revisionID == id else { return }
                     if needsAnswer {
-                        self.revisionProgress = userIndex == start ? "Revising answer…" : "Revising later answer \(userIndex / 2 + 1)…"
-                        var answer = ChatMessage(id: original[answerIndex].id, role: .assistant, content: "")
-                        answer.isComplete = false
-                        answer.generationStartedAt = .now
-                        answer.streamingPhase = .waiting
+                        self.revisionProgress = (isSingleTurnRetry && userIndex == start)
+                            ? nil
+                            : (userIndex == start ? "Revising answer…" : "Revising later answer \(userIndex / 2 + 1)…")
+                        var answer = Self.blankRevisionAnswer(from: original[answerIndex])
+                        var startPreview = revised
+                        startPreview[answerIndex] = answer
+                        self.revisionPreview = startPreview
                         let webEnabled = self.preferences.webSearchEnabled
                         let pythonEnabled = self.preferences.pythonInterpreterEnabled
                         let activeTools = ToolExecutor.toolDefinitions(webSearch: webEnabled, pythonInterpreter: pythonEnabled)
@@ -746,6 +826,8 @@ final class ChatController: ObservableObject {
                                     self.revisionPreview = preview
                                 }
                             }
+                            try Task.checkCancellation()
+                            guard self.revisionID == id else { return }
                             let calls = accumulator.build()
                             guard !calls.isEmpty else { break }
                             Self.finalizeInitialToolActivities(for: calls, baseIndex: activityBase, into: &answer.toolActivities)
@@ -786,16 +868,22 @@ final class ChatController: ObservableObject {
                             postToolPreview[answerIndex] = answer
                             self.revisionPreview = postToolPreview
                         }
+                        try Task.checkCancellation()
+                        guard self.revisionID == id else { return }
                         answer.isComplete = true
+                        answer.isInterrupted = false
                         answer.streamingPhase = .idle
                         if answer.reasoningStartedAt != nil && answer.reasoningEndedAt == nil { answer.reasoningEndedAt = .now }
                         revised[answerIndex].replace(with: answer)
                     }
+                    try Task.checkCancellation()
+                    guard self.revisionID == id else { return }
                     self.revisionPreview = revised
                 }
                 try Task.checkCancellation()
                 guard self.revisionID == id else { return }
                 self.messages = revised
+                self.activeRevision = nil
                 self.revisionPreview = nil
                 self.revisionProgress = nil
                 self.revisionTask = nil
@@ -804,6 +892,7 @@ final class ChatController: ObservableObject {
                 self.registerScreenAnnotations(in: revised)
             } catch {
                 guard self.revisionID == id, !Task.isCancelled else { return }
+                self.activeRevision = nil
                 self.revisionPreview = nil
                 self.revisionProgress = nil
                 self.revisionTask = nil

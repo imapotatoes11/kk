@@ -6,6 +6,7 @@ import SwiftUI
 @MainActor
 final class PermissionAssistant {
     static let shared = PermissionAssistant()
+    static let removeFirstHint = "If kk is already in Settings and access isn't being granted (such as after updating), remove it (−) first before dragging it in."
     private(set) var panel: NSPanel?
     private let guidance = PermissionGuidance()
     private let dragArrow = PermissionDragArrow()
@@ -43,7 +44,7 @@ final class PermissionAssistant {
         guidance.showManualRecovery = false
         guidance.accessEnabled = false
         guidance.message = "Then turn on screen recording."
-        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 400, height: 160), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 420, height: 204), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.backgroundColor = .clear
         panel.isOpaque = false
         panel.hasShadow = true
@@ -51,9 +52,21 @@ final class PermissionAssistant {
         panel.level = .floating
         panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
         panel.isReleasedWhenClosed = false
-        panel.contentView = NSHostingView(rootView: PermissionAssistantView(prepared: prepared, onDropAccepted: { [weak self] in self?.appWasDropped() }, guidance: guidance, onClose: { [weak self] in self?.close() }, onReopen: { [weak self] in
-            Task { await self?.reopen() }
-        }))
+        let hosting = NSHostingView(rootView: PermissionAssistantView(
+            prepared: prepared,
+            onDropAccepted: { [weak self] in self?.appWasDropped() },
+            guidance: guidance,
+            onClose: { [weak self] in self?.close() },
+            onReopen: { [weak self] in Task { await self?.reopen() } },
+            onHeightChange: { [weak self] height in
+                guard let self, let panel = self.panel, height > 0, abs(panel.frame.height - height) > 1 else { return }
+                panel.setContentSize(NSSize(width: 420, height: ceil(height)))
+                self.position()
+            }
+        ))
+        panel.contentView = hosting
+        let initialHeight = max(180, ceil(hosting.fittingSize.height))
+        panel.setContentSize(NSSize(width: 420, height: initialHeight))
         self.panel = panel
         position()
         panel.orderFrontRegardless()
@@ -166,25 +179,47 @@ private struct PermissionAssistantView: View {
     @ObservedObject var guidance: PermissionGuidance
     let onClose: () -> Void
     let onReopen: () -> Void
+    var onHeightChange: ((CGFloat) -> Void)? = nil
+
     var body: some View {
-        HStack(spacing: 16) {
+        HStack(alignment: .top, spacing: 16) {
             DraggableAppIcon(prepared: prepared, onDropAccepted: onDropAccepted).frame(width: 56, height: 64)
             VStack(alignment: .leading, spacing: 6) {
-                Text(guidance.appDropped ? "Finish in System Settings" : "Drag kk into the app list").font(.system(size: 14, weight: .semibold))
-                Text(guidance.preparationError ?? guidance.message).font(.system(size: 12)).foregroundStyle(.secondary)
-                Text("If asked, choose Quit & Reopen in Settings.").font(.system(size: 11)).foregroundStyle(.secondary)
+                Text(guidance.appDropped ? "Finish in System Settings" : "Drag kk into the app list")
+                    .font(.system(size: 14, weight: .semibold))
+                Text(guidance.preparationError ?? guidance.message)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("If asked, choose Quit & Reopen in Settings.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if !guidance.accessEnabled {
+                    Text(PermissionAssistant.removeFirstHint)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 Toggle("Reopen when I return to kk", isOn: $guidance.automaticallyReopen).font(.system(size: 11))
                 DisclosureGroup("Already enabled?", isExpanded: $guidance.showManualRecovery) {
                     Button("Reopen kk", action: onReopen).font(.system(size: 11)).disabled(guidance.isReopening)
                 }.font(.system(size: 11))
             }
             Spacer(minLength: 0)
-            Button(action: onClose) { Image(systemName: "xmark").font(.system(size: 11)) }.buttonStyle(.plain).accessibilityLabel("Close permission helper")
+            Button(action: onClose) { Image(systemName: "xmark").font(.system(size: 11)) }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Close permission helper")
         }
         .padding(16)
+        .frame(width: 420, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
         .background { PopupBackground(material: .liquidGlass) }
         .clipShape(RoundedRectangle(cornerRadius: 16))
         .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(.gray.opacity(0.3), lineWidth: 1) }
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+            onHeightChange?(height)
+        }
     }
 }
 

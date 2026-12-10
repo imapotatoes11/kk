@@ -12,6 +12,10 @@ struct ConversationMessageRow: View {
 
     private var shown: ChatMessage { message.displayingVersion(selectedVersion) }
     private var versionIndex: Int { selectedVersion ?? message.previousVersions.count }
+    private var isRowStreaming: Bool {
+        chat.isRevising ? !message.isComplete : chat.isStreaming && !message.isComplete && message.id == chat.messages.last?.id
+    }
+    private var canRevise: Bool { message.isComplete || message.isInterrupted }
 
     var body: some View {
         VStack(alignment: message.role == .user ? .trailing : .leading, spacing: 6) {
@@ -27,10 +31,10 @@ struct ConversationMessageRow: View {
             } else {
                 AssistantMessageView(message: shown,
                     // A finished answer renders as complete while its screen marks are checked.
-                    isStreaming: chat.isRevising ? !message.isComplete : chat.isStreaming && !message.isComplete && message.id == chat.messages.last?.id,
+                    isStreaming: isRowStreaming,
                     preferences: preferences, onCopy: onCopy,
-                    onRetry: message.isComplete ? { chat.retry(responseID: message.id) } : nil,
-                    onEdit: message.isComplete ? { chat.beginEditing(responseID: message.id) } : nil,
+                    onRetry: canRevise ? { chat.retry(responseID: message.id) } : nil,
+                    onEdit: canRevise ? { chat.beginEditing(responseID: message.id) } : nil,
                     actionsDisabled: chat.isStreaming || chat.editingMessageID != nil)
                 if message.id != chat.visibleMessages.last?.id { Divider() }
             }
@@ -52,8 +56,8 @@ struct ConversationMessageRow: View {
                 }
                 .font(.system(size: 11))
                 .buttonStyle(.borderless)
-                .opacity(hovered || selectedVersion != nil || focusedHistory != nil ? 1 : 0)
-                .disabled(chat.isRevising)
+                .opacity(hovered || selectedVersion != nil || focusedHistory != nil || isRowStreaming ? 1 : 0.72)
+                .disabled(chat.isRevising || isRowStreaming)
                 .help("Browse earlier versions. Copy, retry, edit, and follow-ups use the newest version.")
             }
         }

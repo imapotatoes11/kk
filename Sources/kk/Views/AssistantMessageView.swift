@@ -150,6 +150,10 @@ struct AssistantMessageView: View {
                         .help("Copy the newest answer, including when viewing an older version")
                     if let onRetry { Button(action: onRetry) { Label("Retry", systemImage: "arrow.clockwise") }.accessibilityLabel("Retry generation") }
                     if let onEdit { Button(action: onEdit) { Label("Edit prompt", systemImage: "pencil") }.accessibilityLabel("Edit prompt") }
+                    if !isStreaming && message.isInterrupted {
+                        Text("Stopped")
+                            .foregroundStyle(.tertiary)
+                    }
                 }
                 .buttonStyle(.borderless).font(.system(size: 11)).foregroundStyle(.secondary)
                 .disabled(actionsDisabled)

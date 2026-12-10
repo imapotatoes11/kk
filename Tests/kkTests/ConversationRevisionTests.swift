@@ -329,6 +329,109 @@ final class ConversationRevisionTests: XCTestCase {
     }
 
     @MainActor
+    func testRetryImmediatelyShowsBlankRespondingStateWithVersionCountAndStopBehavior() async throws {
+        // Case 1: Stop while still blank (before any token arrives) -> reverts to previous completed response.
+        do {
+            let fixture = RevisionFixture([
+                .text("Original completed answer"),
+                .text("Slow replacement", delay: 1.5)
+            ])
+            let (chat, session) = makeChat(fixture)
+            defer { chat.reset(); session.invalidateAndCancel() }
+            try await send("Question", chat)
+            let original = chat.messages
+
+            chat.retry(responseID: original[1].id)
+            // Immediately in blank responding state with previous version preserved (<2/2>).
+            XCTAssertTrue(chat.isRevising)
+            XCTAssertTrue(chat.isStreaming)
+            XCTAssertEqual(chat.visibleMessages[1].content, "")
+            XCTAssertFalse(chat.visibleMessages[1].isComplete)
+            XCTAssertEqual(chat.visibleMessages[1].previousVersions.count, 1)
+            XCTAssertEqual(chat.visibleMessages[1].displayingVersion(0).content, "Original completed answer")
+
+            chat.stop()
+            try await Task.sleep(for: .milliseconds(100))
+            XCTAssertFalse(chat.isRevising)
+            XCTAssertFalse(chat.isStreaming)
+            XCTAssertNil(chat.revisionPreview)
+            XCTAssertNil(chat.revisionNotice)
+            XCTAssertEqual(chat.messages[1].content, "Original completed answer")
+            XCTAssertTrue(chat.messages[1].previousVersions.isEmpty)
+            XCTAssertTrue(chat.messages[1].isComplete)
+        }
+
+        // Case 2: Stop while thinking-only (reasoning arrived, no text content) -> reverts to previous completed response.
+        do {
+            let fixture = RevisionFixture([
+                .text("Original completed answer"),
+                .streamed([
+                    (content: nil, reasoning: "Thinking through the bug…", delay: 0.02),
+                    (content: "Late answer", reasoning: nil, delay: 1.5)
+                ])
+            ])
+            let (chat, session) = makeChat(fixture)
+            defer { chat.reset(); session.invalidateAndCancel() }
+            try await send("Question", chat)
+
+            chat.retry(responseID: chat.messages[1].id)
+            try await wait { !chat.visibleMessages[1].reasoning.isEmpty }
+            XCTAssertEqual(chat.visibleMessages[1].content, "")
+            XCTAssertEqual(chat.visibleMessages[1].previousVersions.count, 1)
+
+            chat.stop()
+            try await Task.sleep(for: .milliseconds(100))
+            XCTAssertFalse(chat.isRevising)
+            XCTAssertFalse(chat.isStreaming)
+            XCTAssertNil(chat.revisionNotice)
+            XCTAssertEqual(chat.messages[1].content, "Original completed answer")
+            XCTAssertTrue(chat.messages[1].previousVersions.isEmpty)
+            XCTAssertTrue(chat.messages[1].isComplete)
+        }
+
+        // Case 3: Stop after partial text arrived -> keeps interrupted partial response (2/2) with 1/2 preserved, and can retry again.
+        do {
+            let fixture = RevisionFixture([
+                .text("Original completed answer"),
+                .streamed([
+                    (content: "Partial hint about ", reasoning: nil, delay: 0.02),
+                    (content: "the second bug.", reasoning: nil, delay: 1.5)
+                ]),
+                .text("Full third answer")
+            ])
+            let (chat, session) = makeChat(fixture)
+            defer { chat.reset(); session.invalidateAndCancel() }
+            try await send("Question", chat)
+
+            chat.retry(responseID: chat.messages[1].id)
+            try await wait { chat.visibleMessages[1].content == "Partial hint about " }
+            XCTAssertEqual(chat.visibleMessages[1].previousVersions.count, 1)
+
+            chat.stop()
+            try await Task.sleep(for: .milliseconds(100))
+            XCTAssertFalse(chat.isRevising)
+            XCTAssertFalse(chat.isStreaming)
+            XCTAssertNil(chat.revisionPreview)
+            XCTAssertNil(chat.revisionNotice)
+            XCTAssertEqual(chat.messages[1].content, "Partial hint about ")
+            XCTAssertTrue(chat.messages[1].isInterrupted)
+            XCTAssertFalse(chat.messages[1].isComplete)
+            XCTAssertEqual(chat.messages[1].previousVersions.count, 1)
+            XCTAssertEqual(chat.messages[1].displayingVersion(0).content, "Original completed answer")
+            XCTAssertFalse(chat.messages[1].displayingVersion(0).isInterrupted)
+
+            // Retrying from the interrupted partial response works cleanly.
+            chat.retry(responseID: chat.messages[1].id)
+            XCTAssertEqual(chat.visibleMessages[1].previousVersions.count, 2, "Now showing 3/3 during regeneration")
+            try await wait { !chat.isStreaming }
+            XCTAssertEqual(chat.messages[1].content, "Full third answer")
+            XCTAssertTrue(chat.messages[1].isComplete)
+            XCTAssertFalse(chat.messages[1].isInterrupted)
+            XCTAssertEqual(chat.messages[1].previousVersions.count, 2)
+        }
+    }
+
+    @MainActor
     private func render(_ view: NSView, name: String) throws {
         guard let folder = ProcessInfo.processInfo.environment["KK_RENDER_DIR"] else { return }
         try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
@@ -363,12 +466,21 @@ final class ConversationRevisionTests: XCTestCase {
 }
 
 private final class RevisionFixture: @unchecked Sendable {
-    struct Reply {
+    struct Chunk: Sendable {
+        let content: String?
+        let reasoning: String?
+        let delay: TimeInterval
+    }
+    struct Reply: Sendable {
         let content: String
         let delay: TimeInterval
         let status: Int
-        static func text(_ content: String, delay: TimeInterval = 0) -> Self { Self(content: content, delay: delay, status: 200) }
-        static func error(_ status: Int, _ message: String) -> Self { Self(content: message, delay: 0, status: status) }
+        let chunks: [Chunk]?
+        static func text(_ content: String, delay: TimeInterval = 0) -> Self { Self(content: content, delay: delay, status: 200, chunks: nil) }
+        static func error(_ status: Int, _ message: String) -> Self { Self(content: message, delay: 0, status: status, chunks: nil) }
+        static func streamed(_ items: [(content: String?, reasoning: String?, delay: TimeInterval)]) -> Self {
+            Self(content: "", delay: 0, status: 200, chunks: items.map { Chunk(content: $0.content, reasoning: $0.reasoning, delay: $0.delay) })
+        }
     }
     private let lock = NSLock()
     private var replies: [Reply]
@@ -405,6 +517,27 @@ private final class RevisionProtocol: URLProtocol, @unchecked Sendable {
     override func startLoading() {
         guard let fixture = Self.lock.withLock({ Self.fixtures[request.url?.host ?? ""] }) else { return }
         let reply = fixture.next(request)
+        if let chunks = reply.chunks {
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "text/event-stream"])!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            var cumulativeDelay: TimeInterval = 0
+            for (index, chunk) in chunks.enumerated() {
+                cumulativeDelay += chunk.delay
+                let isLast = index == chunks.count - 1
+                DispatchQueue.global().asyncAfter(deadline: .now() + cumulativeDelay) { [self] in
+                    guard !cancellationLock.withLock({ cancelled }) else { return }
+                    var delta: [String: Any] = [:]
+                    if let content = chunk.content { delta["content"] = content }
+                    if let reasoning = chunk.reasoning { delta["reasoning_content"] = reasoning }
+                    let data = try! JSONSerialization.data(withJSONObject: ["choices": [["delta": delta]]])
+                    var line = "data: " + String(decoding: data, as: UTF8.self) + "\n\n"
+                    if isLast { line += "data: [DONE]\n\n" }
+                    client?.urlProtocol(self, didLoad: Data(line.utf8))
+                    if isLast { client?.urlProtocolDidFinishLoading(self) }
+                }
+            }
+            return
+        }
         DispatchQueue.global().asyncAfter(deadline: .now() + reply.delay) { [self] in
             guard !cancellationLock.withLock({ cancelled }) else { return }
             let data = try! JSONSerialization.data(withJSONObject: ["choices": [["delta": ["content": reply.content]]]])

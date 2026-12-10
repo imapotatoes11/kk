@@ -95,6 +95,8 @@ struct PanelRootView: View {
         .onChange(of: chat.isStreaming) { _, _ in resizePanel() }
         .onChange(of: chat.prompt) { _, _ in resizePanel() }
         .onChange(of: chat.messages) { _, _ in resizePanel() }
+        .onChange(of: chat.revisionPreview) { _, _ in resizePanel() }
+        .onChange(of: chat.revisionNotice) { _, _ in resizePanel() }
         .onChange(of: preferences.popupSize) { _, _ in resizePanel() }
         .onChange(of: preferences.openingWidth) { _, _ in resizePanel() }
         .onChange(of: preferences.answerTextSize) { _, _ in resizePanel() }

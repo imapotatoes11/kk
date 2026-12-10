@@ -124,4 +124,25 @@ extension PermissionAssistantTests {
         }
         XCTAssertEqual(launches, 1)
     }
+
+    @MainActor
+    func testPermissionHelperRendersRemoveFirstHintAndFitsContents() async throws {
+        _ = NSApplication.shared
+        XCTAssertTrue(PermissionAssistant.removeFirstHint.contains("remove it"), "Hint explains removing an existing entry first")
+        let helper = PermissionAssistant(accessCheck: { false })
+        defer { helper.close() }
+        helper.show(appURL: URL(fileURLWithPath: "/Applications/kk.app"))
+        try await Task.sleep(for: .milliseconds(150))
+        let panel = try XCTUnwrap(helper.panel)
+        let view = try XCTUnwrap(panel.contentView)
+        view.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThanOrEqual(panel.frame.width, 400)
+        XCTAssertGreaterThanOrEqual(panel.frame.height, 180)
+        if let dir = ProcessInfo.processInfo.environment["KK_RENDER_DIR"],
+           let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
+            view.cacheDisplay(in: view.bounds, to: rep)
+            try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+            try rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: dir).appendingPathComponent("permission-helper.png"))
+        }
+    }
 }
