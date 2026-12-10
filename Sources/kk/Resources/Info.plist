@@ -9,9 +9,9 @@
 	<key>CFBundleIconFile</key>
 	<string>AppIconDark</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.0.2</string>
+	<string>1.0.3</string>
 	<key>CFBundleVersion</key>
-	<string>1002</string>
+	<string>1003</string>
 	<key>CFBundleName</key>
 	<string>kk</string>
 	<key>CFBundlePackageType</key>
