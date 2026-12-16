@@ -37,9 +37,17 @@ struct AIAnnotation: Hashable, Sendable, Identifiable {
     /// The index of the screen capture in the question, starting at 0.
     var display: Int
     var shape: Shape
+    /// The color family the model asked for, or red.
     var color: AnnotationColor
     var label: String?
     var step: Int?
+    /// Whether the model picked `color` itself, which dynamic coloring keeps.
+    var colorChosen = false
+    /// The shade dynamic coloring adjusted `color` to, so the mark stands out from the screen.
+    var shade: AIAnnotationColoring.RGB?
+
+    /// The color the mark is drawn in.
+    var paint: AIAnnotationColoring.RGB { shade ?? AIAnnotationColoring.RGB(color) }
 
     /// The area the shape covers, in normalized coordinates.
     var bounds: CGRect {
@@ -177,10 +185,25 @@ enum AIAnnotationParser {
         }()
         let label = (item["label"] ?? item["text"] ?? item["title"] ?? item["note"]).flatMap { $0 as? String }
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.flatMap { $0.isEmpty ? nil : String($0.prefix(60)) }
-        let color = (item["color"] as? String).flatMap { AnnotationColor(rawValue: $0.lowercased().trimmingCharacters(in: .whitespaces)) } ?? .red
+        let requested = (item["color"] as? String).flatMap(annotationColor(named:))
         let display = ((item["display"] ?? item["screen"] ?? item["image"]) as? NSNumber)?.intValue ?? 0
         let step = (item["step"] as? NSNumber)?.intValue ?? (item["step"] as? String).flatMap { Int($0) }
-        return AIAnnotation(id: id, display: max(0, display), shape: shape, color: color, label: label, step: step.flatMap { (1...99).contains($0) ? $0 : nil })
+        return AIAnnotation(id: id, display: max(0, display), shape: shape, color: requested ?? .red, label: label,
+                            step: step.flatMap { (1...99).contains($0) ? $0 : nil }, colorChosen: requested != nil)
+    }
+
+    /// A palette color from a model-written name, accepting common near-synonyms.
+    static func annotationColor(named name: String) -> AnnotationColor? {
+        let key = name.lowercased().trimmingCharacters(in: .whitespaces)
+        if let color = AnnotationColor(rawValue: key), AIAnnotationColoring.palette.contains(color) { return color }
+        return switch key {
+        case "crimson", "scarlet": .red
+        case "amber", "gold": .yellow
+        case "lime", "emerald": .green
+        case "cyan", "teal", "azure", "sky": .blue
+        case "violet", "lavender", "indigo": .purple
+        default: nil
+        }
     }
 
     private static func numbers(_ value: Any?) -> [CGFloat]? {
@@ -300,7 +323,7 @@ enum AIAnnotationParser {
             if let label = mark.label, let data = try? JSONEncoder().encode(label), let encoded = String(data: data, encoding: .utf8) {
                 fields.append("\"label\": \(encoded)")
             }
-            if mark.color != .red { fields.append("\"color\": \"\(mark.color.rawValue)\"") }
+            if mark.colorChosen || mark.color != .red { fields.append("\"color\": \"\(mark.color.rawValue)\"") }
             if let step = mark.step { fields.append("\"step\": \(step)") }
             if mark.display != 0 { fields.append("\"display\": \(mark.display)") }
             return "    {" + fields.joined(separator: ", ") + "}"

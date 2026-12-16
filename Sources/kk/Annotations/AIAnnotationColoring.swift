@@ -1,9 +1,11 @@
 import AppKit
 import CoreGraphics
+import SwiftUI
 
 /// The color the model's marks are drawn in.
 enum ScreenMarkColor: String, CaseIterable, Identifiable, Sendable {
-    /// Red, unless red would blend into what's behind a mark; then the most distinct accent.
+    /// The model's colors (red by default), with each shade nudged where it would blend into
+    /// what's behind a mark.
     case dynamic
     case red, orange, yellow, green, blue, purple, white, black
 
@@ -24,21 +26,44 @@ struct ScreenMarkStyle: Equatable, Sendable {
     static let lineWidths: ClosedRange<Double> = 1...8
 }
 
-/// Picks mark colors that stand out from the screen under each mark.
+/// Keeps the model's mark colors legible over the screen under each mark. A color the model
+/// picked keeps its identity: only its hue, saturation, and brightness shift, within limits.
 enum AIAnnotationColoring {
     static let preferred: AnnotationColor = .red
-    /// Accent colors dynamic mode chooses from.
-    static let candidates: [AnnotationColor] = [.red, .orange, .yellow, .green, .blue, .purple]
-    /// Below this distinctness, red is replaced.
+    /// Used for marks the model left uncolored when no shade of red stands out. Blue, not
+    /// green, so a red/green pair never reads as wrong/right by accident.
+    static let alternate: AnnotationColor = .blue
+    /// Colors the model can ask for.
+    static let palette: [AnnotationColor] = [.red, .orange, .yellow, .green, .blue, .purple]
+    /// Below this distinctness, a color's shade is adjusted.
     static let threshold = 0.5
+    /// How far dynamic mode may move a color: hue in degrees, saturation and brightness in 0–1.
+    static let maxHueShift = 15.0
+    static let maxSaturationShift = 0.35
+    static let maxBrightnessShift = 0.4
 
-    struct RGB: Equatable, Sendable {
+    struct RGB: Hashable, Sendable {
         var r: Double, g: Double, b: Double
 
         init(r: Double, g: Double, b: Double) { self.r = r; self.g = g; self.b = b }
         init(_ color: AnnotationColor) {
             let (r, g, b) = color.components
             self.init(r: Double(r), g: Double(g), b: Double(b))
+        }
+
+        init(hue: Double, saturation: Double, brightness: Double) {
+            let h = (hue.truncatingRemainder(dividingBy: 360) + 360).truncatingRemainder(dividingBy: 360) / 60
+            let s = min(max(saturation, 0), 1), v = min(max(brightness, 0), 1)
+            let c = v * s, x = c * (1 - abs(h.truncatingRemainder(dividingBy: 2) - 1)), m = v - c
+            let (r, g, b): (Double, Double, Double) = switch Int(h) {
+            case 0: (c, x, 0)
+            case 1: (x, c, 0)
+            case 2: (0, c, x)
+            case 3: (0, x, c)
+            case 4: (x, 0, c)
+            default: (c, 0, x)
+            }
+            self.init(r: r + m, g: g + m, b: b + m)
         }
 
         var luminance: Double {
@@ -57,6 +82,13 @@ enum AIAnnotationColoring {
             if hue < 0 { hue += 360 }
             return (hue, maxValue == 0 ? 0 : delta / maxValue)
         }
+
+        var brightness: Double { max(r, g, b) }
+
+        var cgColor: CGColor { CGColor(srgbRed: r, green: g, blue: b, alpha: 1) }
+        var color: Color { Color(cgColor: cgColor) }
+        /// Whether text on this color reads better in black than white.
+        var prefersDarkText: Bool { luminance > 0.33 }
     }
 
     static func contrast(_ a: RGB, _ b: RGB) -> Double {
@@ -64,10 +96,9 @@ enum AIAnnotationColoring {
         return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
     }
 
-    /// 0–1: how well `color` stands out on `background`, from luminance contrast and, on
+    /// 0–1: how well `mark` stands out on `background`, from luminance contrast and, on
     /// colorful backgrounds, hue difference.
-    static func distinctness(_ color: AnnotationColor, on background: RGB) -> Double {
-        let mark = RGB(color)
+    static func distinctness(_ mark: RGB, on background: RGB) -> Double {
         let contrastScore = min(contrast(mark, background), 4.5) / 4.5
         let (backgroundHue, backgroundSaturation) = background.hueSaturation
         let hueScore: Double
@@ -80,22 +111,67 @@ enum AIAnnotationColoring {
         return 0.55 * contrastScore + 0.45 * hueScore
     }
 
-    static func choose(on background: RGB) -> AnnotationColor {
-        if distinctness(preferred, on: background) >= threshold { return preferred }
-        return candidates.max { distinctness($0, on: background) < distinctness($1, on: background) } ?? preferred
+    static func distinctness(_ color: AnnotationColor, on background: RGB) -> Double {
+        distinctness(RGB(color), on: background)
+    }
+
+    /// The shade of `color` closest to it that stands out on `background`, or the most distinct
+    /// shade within the shift limits when none does.
+    static func adjusted(_ color: AnnotationColor, on background: RGB) -> (shade: RGB, distinctness: Double) {
+        let base = RGB(color)
+        let baseScore = distinctness(base, on: background)
+        if baseScore >= threshold { return (base, baseScore) }
+        let (hue, saturation) = base.hueSaturation
+        let brightness = base.brightness
+        let steps = [0.0, -0.5, 0.5, -1, 1]
+        var passing: (shade: RGB, score: Double, cost: Double)?
+        var best = (shade: base, score: baseScore)
+        for dh in steps {
+            for ds in steps {
+                for dv in steps {
+                    // Neutral colors have no hue or saturation to move.
+                    if saturation < 0.05 && (dh != 0 || ds != 0) { continue }
+                    let shade = RGB(hue: hue + dh * maxHueShift,
+                                    saturation: saturation + ds * maxSaturationShift,
+                                    brightness: brightness + dv * maxBrightnessShift)
+                    let score = distinctness(shade, on: background)
+                    if score > best.score { best = (shade, score) }
+                    guard score >= threshold else { continue }
+                    let cost = abs(dh) + abs(ds) + abs(dv)
+                    if passing == nil || cost < passing!.cost || (cost == passing!.cost && score > passing!.score) {
+                        passing = (shade, score, cost)
+                    }
+                }
+            }
+        }
+        if let passing { return (passing.shade, passing.score) }
+        return (best.shade, best.score)
+    }
+
+    /// The shade a mark is drawn in on `background`. Marks the model colored keep their color
+    /// family; uncolored marks fall back to blue when no shade of red stands out.
+    static func shade(for color: AnnotationColor, chosen: Bool, on background: RGB) -> (color: AnnotationColor, shade: RGB) {
+        let first = adjusted(color, on: background)
+        if chosen || color != preferred || first.distinctness >= threshold { return (color, first.shade) }
+        let fallback = adjusted(alternate, on: background)
+        return fallback.distinctness > first.distinctness ? (alternate, fallback.shade) : (color, first.shade)
     }
 
     /// Applies `mode` to `marks`. Dynamic mode reads the area around each mark in its capture.
     static func apply(_ mode: ScreenMarkColor, to marks: [AIAnnotation], images: [Int: CGImage]) -> [AIAnnotation] {
-        if let fixed = mode.fixed { return marks.map { var mark = $0; mark.color = fixed; return mark } }
+        if let fixed = mode.fixed { return marks.map { var mark = $0; mark.color = fixed; mark.shade = nil; return mark } }
         var samplers: [Int: Sampler] = [:]
         return marks.map { mark in
             var mark = mark
-            mark.color = preferred
+            mark.shade = nil
             if let image = images[mark.display] {
                 let sampler = samplers[mark.display] ?? Sampler(image)
                 samplers[mark.display] = sampler
-                if let background = sampler?.average(around: mark) { mark.color = choose(on: background) }
+                if let background = sampler?.average(around: mark) {
+                    let result = shade(for: mark.color, chosen: mark.colorChosen, on: background)
+                    mark.color = result.color
+                    if result.shade != RGB(result.color) { mark.shade = result.shade }
+                }
             }
             return mark
         }

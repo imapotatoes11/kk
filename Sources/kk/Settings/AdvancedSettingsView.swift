@@ -130,7 +130,7 @@ struct AdvancedSettingsView: View {
                             }
                         }
                     }
-                    .help("Dynamic uses red, or the most distinct accent color where red would blend into what's behind a mark.")
+                    .help("Dynamic uses the colors the model picks (red by default) and shifts their hue, saturation, or brightness slightly where a mark would blend into what's behind it. Uncolored marks switch to blue when no shade of red stands out.")
                     Stepper(value: $preferences.screenMarkTextScale, in: ScreenMarkStyle.textScales, step: 0.1) {
                         HStack {
                             Text("Mark text size")

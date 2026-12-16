@@ -18,9 +18,11 @@ final class ScreenAnnotationParserTests: XCTestCase {
         XCTAssertEqual(marks[0].id, "save")
         XCTAssertEqual(marks[0].shape, .box(CGRect(x: 100, y: 200, width: 200, height: 60)))
         XCTAssertEqual(marks[0].color, .blue)
+        XCTAssertTrue(marks[0].colorChosen)
         XCTAssertEqual(marks[0].step, 1)
         XCTAssertEqual(marks[1].id, "2", "Missing ids are numbered")
         XCTAssertEqual(marks[1].color, .red, "Red by default")
+        XCTAssertFalse(marks[1].colorChosen)
         XCTAssertEqual(marks[2].shape, .arrow(from: CGPoint(x: 800, y: 100), to: CGPoint(x: 600, y: 220)))
         XCTAssertEqual(marks[2].target, CGPoint(x: 600, y: 220), "An arrow points at its tip")
         XCTAssertEqual(marks[3].display, 1)
@@ -584,16 +586,52 @@ private final class MarksProtocol: URLProtocol, @unchecked Sendable {
 final class ScreenMarkStyleTests: XCTestCase {
     private typealias RGB = AIAnnotationColoring.RGB
 
+    private func hueDistance(_ a: RGB, _ b: RGB) -> Double {
+        let d = abs(a.hueSaturation.hue - b.hueSaturation.hue)
+        return min(d, 360 - d)
+    }
+
     func testDynamicColorKeepsRedUnlessItBlendsIn() {
-        XCTAssertEqual(AIAnnotationColoring.choose(on: RGB(r: 1, g: 1, b: 1)), .red, "White documents")
-        XCTAssertEqual(AIAnnotationColoring.choose(on: RGB(r: 0.12, g: 0.12, b: 0.12)), .red, "Dark mode windows")
-        XCTAssertEqual(AIAnnotationColoring.choose(on: RGB(r: 0.15, g: 0.35, b: 0.75)), .red, "Blue backgrounds")
-        for background in [RGB(r: 1, g: 0.23, b: 0.19), RGB(r: 0.85, g: 0.3, b: 0.35), RGB(r: 0.45, g: 0.45, b: 0.45), RGB(r: 1, g: 0.55, b: 0.4)] {
-            let chosen = AIAnnotationColoring.choose(on: background)
-            XCTAssertNotEqual(chosen, .red, "Red blends into \(background)")
-            XCTAssertTrue(AIAnnotationColoring.candidates.contains(chosen), "An accent color, not white or black")
-            XCTAssertGreaterThan(AIAnnotationColoring.distinctness(chosen, on: background), AIAnnotationColoring.distinctness(.red, on: background))
+        for background in [RGB(r: 1, g: 1, b: 1), RGB(r: 0.12, g: 0.12, b: 0.12), RGB(r: 0.15, g: 0.35, b: 0.75)] {
+            let result = AIAnnotationColoring.shade(for: .red, chosen: false, on: background)
+            XCTAssertEqual(result.color, .red, "\(background)")
+            XCTAssertEqual(result.shade, RGB(.red), "Red stays untouched on \(background)")
         }
+    }
+
+    func testDynamicColorShiftsShadesWithinLimits() {
+        for color in AIAnnotationColoring.palette {
+            for background in [RGB(color), RGB(r: 0.45, g: 0.45, b: 0.45), RGB(r: 0.3, g: 0.08, b: 0.08), RGB(r: 1, g: 0.55, b: 0.4)] {
+                let base = RGB(color)
+                let result = AIAnnotationColoring.shade(for: color, chosen: true, on: background)
+                XCTAssertEqual(result.color, color, "A chosen color is never swapped")
+                XCTAssertLessThanOrEqual(hueDistance(result.shade, base), AIAnnotationColoring.maxHueShift + 0.5)
+                XCTAssertLessThanOrEqual(abs(result.shade.hueSaturation.saturation - base.hueSaturation.saturation), AIAnnotationColoring.maxSaturationShift + 0.01)
+                XCTAssertLessThanOrEqual(abs(result.shade.brightness - base.brightness), AIAnnotationColoring.maxBrightnessShift + 0.01)
+                XCTAssertGreaterThanOrEqual(AIAnnotationColoring.distinctness(result.shade, on: background),
+                                            AIAnnotationColoring.distinctness(base, on: background))
+            }
+        }
+        // A red mark on a red error banner becomes a clearly different shade without leaving red.
+        let banner = RGB(.red)
+        let shifted = AIAnnotationColoring.shade(for: .red, chosen: true, on: banner).shade
+        XCTAssertNotEqual(shifted, banner)
+        XCTAssertGreaterThan(AIAnnotationColoring.distinctness(shifted, on: banner), AIAnnotationColoring.distinctness(banner, on: banner) + 0.15)
+        // A light-green mark on white darkens to a green that reads.
+        let green = AIAnnotationColoring.shade(for: .green, chosen: true, on: RGB(r: 1, g: 1, b: 1)).shade
+        XCTAssertGreaterThanOrEqual(AIAnnotationColoring.distinctness(green, on: RGB(r: 1, g: 1, b: 1)), AIAnnotationColoring.threshold)
+        XCTAssertLessThan(green.brightness, RGB(.green).brightness)
+    }
+
+    func testUncoloredMarksFallBackToBlueNotGreen() {
+        let gray = RGB(r: 0.45, g: 0.45, b: 0.45)
+        let banner = RGB(r: 0.85, g: 0.3, b: 0.35)
+        for background in [gray, banner] {
+            let result = AIAnnotationColoring.shade(for: .red, chosen: false, on: background)
+            XCTAssertNotEqual(result.color, .green, "Never green, which reads as \"correct\"")
+            XCTAssertTrue([.red, .blue].contains(result.color))
+        }
+        XCTAssertEqual(AIAnnotationColoring.alternate, .blue)
     }
 
     func testColorModesAndSampling() {
@@ -602,13 +640,34 @@ final class ScreenMarkStyleTests: XCTestCase {
         // The left half is red, like an error banner.
         context.setFillColor(AnnotationColor.red.cgColor); context.fill(CGRect(x: 0, y: 0, width: 100, height: 100))
         let image = context.makeImage()!
-        let onRed = AIAnnotation(id: "1", display: 0, shape: .box(CGRect(x: 150, y: 300, width: 200, height: 300)), color: .green)
-        let onWhite = AIAnnotation(id: "2", display: 0, shape: .point(CGPoint(x: 800, y: 500)), color: .green)
-        let dynamic = AIAnnotationColoring.apply(.dynamic, to: [onRed, onWhite], images: [0: image])
-        XCTAssertNotEqual(dynamic[0].color, .red, "A mark on red switches color")
-        XCTAssertEqual(dynamic[1].color, .red, "A mark on white stays red, whatever the model asked for")
-        XCTAssertEqual(AIAnnotationColoring.apply(.blue, to: [onRed, onWhite], images: [:]).map(\.color), [.blue, .blue])
-        XCTAssertEqual(AIAnnotationColoring.apply(.dynamic, to: [onRed], images: [:]).map(\.color), [.red], "Without a capture, red")
+        let onRed = AIAnnotation(id: "1", display: 0, shape: .box(CGRect(x: 150, y: 300, width: 200, height: 300)), color: .red)
+        let greenOnWhite = AIAnnotation(id: "2", display: 0, shape: .point(CGPoint(x: 800, y: 500)), color: .green, colorChosen: true)
+        let chosenRedOnRed = AIAnnotation(id: "3", display: 0, shape: .box(CGRect(x: 150, y: 300, width: 200, height: 300)), color: .red, colorChosen: true)
+        let dynamic = AIAnnotationColoring.apply(.dynamic, to: [onRed, greenOnWhite, chosenRedOnRed], images: [0: image])
+        XCTAssertNotEqual(dynamic[0].paint, RGB(.red), "A mark on red changes shade")
+        XCTAssertNotEqual(dynamic[0].color, .green)
+        XCTAssertEqual(dynamic[1].color, .green, "The model's color is kept")
+        XCTAssertLessThanOrEqual(hueDistance(dynamic[1].paint, RGB(.green)), AIAnnotationColoring.maxHueShift + 0.5, "…as a shade of green")
+        XCTAssertEqual(AIAnnotationColoring.apply(.dynamic, to: [greenOnWhite.with(color: .blue)], images: [0: image])[0].paint, RGB(.blue),
+                       "Untouched where it already stands out")
+        XCTAssertEqual(dynamic[2].color, .red, "A chosen red stays red")
+        XCTAssertNotEqual(dynamic[2].paint, RGB(.red), "…in a shade that stands out")
+        let fixed = AIAnnotationColoring.apply(.blue, to: dynamic, images: [:])
+        XCTAssertEqual(fixed.map(\.color), [.blue, .blue, .blue])
+        XCTAssertEqual(fixed.map(\.paint), [RGB(.blue), RGB(.blue), RGB(.blue)])
+        XCTAssertEqual(AIAnnotationColoring.apply(.dynamic, to: [onRed], images: [:]).map(\.paint), [RGB(.red)], "Without a capture, red")
+    }
+
+    func testModelColorNamesAndRoundTrip() {
+        XCTAssertEqual(AIAnnotationParser.annotationColor(named: " Blue "), .blue)
+        XCTAssertEqual(AIAnnotationParser.annotationColor(named: "teal"), .blue)
+        XCTAssertEqual(AIAnnotationParser.annotationColor(named: "violet"), .purple)
+        XCTAssertNil(AIAnnotationParser.annotationColor(named: "white"), "Only accent colors")
+        let marks = [AIAnnotation(id: "1", display: 0, shape: .point(CGPoint(x: 10, y: 10)), color: .red, colorChosen: true),
+                     AIAnnotation(id: "2", display: 0, shape: .point(CGPoint(x: 20, y: 20)), color: .red)]
+        let parsed = AIAnnotationParser.parse(AIAnnotationParser.json(for: marks))
+        XCTAssertEqual(parsed?.map(\.colorChosen), [true, false])
+        XCTAssertTrue(KKCopy.screenAnnotationGuidance(displays: 1).contains("\"color\""))
     }
 
     func testTextSizeAndLineWeightChangeTheDrawing() {
@@ -646,4 +705,8 @@ final class ScreenMarkStyleTests: XCTestCase {
         prefs.resetAdvanced()
         XCTAssertEqual(chat.screenAnnotations.markStyle, ScreenMarkStyle())
     }
+}
+
+private extension AIAnnotation {
+    func with(color: AnnotationColor) -> AIAnnotation { var mark = self; mark.color = color; return mark }
 }

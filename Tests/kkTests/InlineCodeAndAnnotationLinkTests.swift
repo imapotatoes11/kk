@@ -88,7 +88,7 @@ final class InlineCodeAndAnnotationLinkTests: XCTestCase {
         let belowMark = AIAnnotation(id: "3", display: 0, shape: .point(CGPoint(x: 180, y: 800)), color: .green)
         let belowArrow = try XCTUnwrap(AIAnnotationConnectorGeometry.arrow(from: source, to: belowMark, displayFrame: display))
         XCTAssertLessThan(belowArrow.start.y, source.minY, "Arrow leaves from bottom edge toward a mark directly below")
-        XCTAssertEqual(belowArrow.color, .green)
+        XCTAssertEqual(belowArrow.color, AIAnnotationColoring.RGB(.green))
     }
 
     @MainActor

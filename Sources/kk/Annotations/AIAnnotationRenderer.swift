@@ -180,7 +180,7 @@ enum AIAnnotationRenderer {
             if let rect = layout.labels[mark.id], let label = mark.label { drawLabel(label, mark: mark, in: rect, context: context, style: style) }
             if let rect = layout.badges[mark.id] {
                 let text = style.showIDs ? "#\(mark.id)" : (mark.step.map(String.init) ?? "")
-                drawBadge(text, color: mark.color, in: rect, context: context, style: style)
+                drawBadge(text, color: mark.paint, in: rect, context: context, style: style)
             }
         }
     }
@@ -193,7 +193,7 @@ enum AIAnnotationRenderer {
     private static func drawShape(_ mark: AIAnnotation, in context: CGContext, size: CGSize, style: Style) {
         let scale = style.scale
         let line = style.lineWidth * scale
-        let color = mark.color.cgColor
+        let color = mark.paint.cgColor
         let highlighted = style.highlighted.contains(mark.id)
         let path = CGMutablePath()
         var fill: CGPath?
@@ -236,7 +236,7 @@ enum AIAnnotationRenderer {
         }
         if let fill {
             context.addPath(fill)
-            context.setFillColor(mark.color.cgColor.copy(alpha: highlighted ? 0.2 : 0.1) ?? color)
+            context.setFillColor(color.copy(alpha: highlighted ? 0.2 : 0.1) ?? color)
             context.fillPath()
         }
         if highlighted { halo(path, context: context, color: color, width: line + 12 * scale) }
@@ -266,11 +266,8 @@ enum AIAnnotationRenderer {
         context.strokePath()
     }
 
-    private static func textColor(on color: AnnotationColor) -> CGColor {
-        switch color {
-        case .yellow, .white, .green, .orange: CGColor(gray: 0, alpha: 1)
-        default: CGColor(gray: 1, alpha: 1)
-        }
+    private static func textColor(on color: AIAnnotationColoring.RGB) -> CGColor {
+        CGColor(gray: color.prefersDarkText ? 0 : 1, alpha: 1)
     }
 
     private static func drawLabel(_ text: String, mark: AIAnnotation, in rect: CGRect, context: CGContext, style: Style) {
@@ -279,13 +276,13 @@ enum AIAnnotationRenderer {
         context.saveGState()
         context.setShadow(offset: CGSize(width: 0, height: -1 * style.scale), blur: 4 * style.scale, color: CGColor(gray: 0, alpha: 0.35))
         context.addPath(pill)
-        context.setFillColor(mark.color.cgColor)
+        context.setFillColor(mark.paint.cgColor)
         context.fillPath()
         context.restoreGState()
-        drawText(text, font: font(size: 13 * style.text), color: textColor(on: mark.color), in: rect.insetBy(dx: 8 * style.text, dy: 0), context: context)
+        drawText(text, font: font(size: 13 * style.text), color: textColor(on: mark.paint), in: rect.insetBy(dx: 8 * style.text, dy: 0), context: context)
     }
 
-    private static func drawBadge(_ text: String, color: AnnotationColor, in rect: CGRect, context: CGContext, style: Style) {
+    private static func drawBadge(_ text: String, color: AIAnnotationColoring.RGB, in rect: CGRect, context: CGContext, style: Style) {
         let radius = rect.height / 2
         let path = CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
         context.addPath(path)

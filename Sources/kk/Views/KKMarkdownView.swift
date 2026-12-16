@@ -74,7 +74,7 @@ struct KKInlineCodeAttribute: TextAttribute {}
 struct KKMarkLinkAttribute: TextAttribute, Hashable {
     let linkKey: String
     let markIDs: [String]
-    let color: AnnotationColor
+    let color: AIAnnotationColoring.RGB
     let marksVisible: Bool
 }
 
@@ -1067,7 +1067,7 @@ private enum KKInlineBuilder {
                         next.markLink = KKMarkLinkAttribute(
                             linkKey: key,
                             markIDs: resolved.marks.map(\.id),
-                            color: primary.color,
+                            color: primary.paint,
                             marksVisible: visible
                         )
                     }

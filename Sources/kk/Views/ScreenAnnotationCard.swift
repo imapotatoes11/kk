@@ -117,7 +117,7 @@ struct ScreenAnnotationCard: View {
 
     private func chip(_ mark: AIAnnotation, visible: Bool) -> some View {
         HStack(spacing: 5) {
-            Circle().fill(mark.color.color).frame(width: 8, height: 8)
+            Circle().fill(mark.paint.color).frame(width: 8, height: 8)
             if let step = mark.step { Text("\(step)").font(.system(size: 11, weight: .bold)).monospacedDigit() }
             if let label = mark.label { Text(label).font(.system(size: 11)).lineLimit(1) }
         }

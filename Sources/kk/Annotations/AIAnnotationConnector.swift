@@ -9,7 +9,7 @@ struct AIAnnotationConnectorArrow: Equatable, Sendable {
     let control1: CGPoint
     let control2: CGPoint
     let end: CGPoint
-    let color: AnnotationColor
+    let color: AIAnnotationColoring.RGB
 
     /// Conservative bounding rect covering the curve, arrowhead, origin dot, and casing.
     var boundingRect: CGRect {
@@ -112,7 +112,7 @@ enum AIAnnotationConnectorGeometry {
             control1: control1,
             control2: control2,
             end: end,
-            color: mark.color
+            color: mark.paint
         )
     }
 
