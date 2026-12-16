@@ -88,7 +88,7 @@ final class ScreenAnnotationParserTests: XCTestCase {
         XCTAssertEqual(AIAnnotationParser.stripping("Done.\n\n```kk-annotate\n{\"annotations\": [{\"ki"), "Done.", "A stopped answer's partial block")
         XCTAssertEqual(AIAnnotationParser.stripping("No marks."), "No marks.")
 
-        let moved = [AIAnnotation(id: "1", display: 0, shape: .box(CGRect(x: 12, y: 14, width: 40, height: 40)), color: .green, label: "The \"button\"", step: 2)]
+        let moved = [AIAnnotation(id: "1", display: 0, shape: .box(CGRect(x: 12, y: 14, width: 40, height: 40)), color: .green, label: "The \"button\"", step: 2, colorChosen: true)]
         let rewritten = AIAnnotationParser.replacingBlocks(in: answer, with: moved)
         XCTAssertEqual(AIAnnotationParser.blocks(in: rewritten).count, 1, "Later blocks are folded into the first")
         XCTAssertEqual(AIAnnotationParser.annotations(in: rewritten), moved, "Written JSON reads back the same")
