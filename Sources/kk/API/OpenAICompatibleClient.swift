@@ -1,11 +1,46 @@
 import Foundation
 
+final class ProviderRetryBudget: @unchecked Sendable {
+    private let lock = NSLock()
+    private var remaining: Int
+
+    init(limit: Int = OpenAICompatibleClient.maxProviderRetries) {
+        remaining = max(0, limit)
+    }
+
+    func consume() -> Bool {
+        lock.withLock {
+            guard remaining > 0 else { return false }
+            remaining -= 1
+            return true
+        }
+    }
+
+    var remainingCount: Int {
+        lock.withLock { remaining }
+    }
+}
+
 struct OpenAICompatibleClient: Sendable {
+    static let maxProviderRetries = 5
+    static let defaultRetryDelays: [Duration] = [
+        .milliseconds(150),
+        .milliseconds(300),
+        .milliseconds(600),
+        .milliseconds(1000),
+        .milliseconds(1500)
+    ]
+
     var session: URLSession = .shared
+    var retryDelay: @Sendable (Int) async throws -> Void = { attempt in
+        let index = min(max(0, attempt - 1), Self.defaultRetryDelays.count - 1)
+        try await Task.sleep(for: Self.defaultRetryDelays[index])
+    }
 
     func streamCompletion(
         request: ChatCompletionRequest,
-        configuration: APIConfiguration
+        configuration: APIConfiguration,
+        retryBudget: ProviderRetryBudget? = nil
     ) -> AsyncThrowingStream<CompletionDelta, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
@@ -22,56 +57,52 @@ struct OpenAICompatibleClient: Sendable {
                 }
                 var emitted = false
                 var currentRequest = request
+                let budget = retryBudget ?? ProviderRetryBudget(limit: Self.maxProviderRetries)
+                var triedWithoutTools = false
+                var triedWithoutReasoning = false
+                var providerRetryAttempt = 0
                 do {
-                    do {
-                        for try await delta in streamOnce(request: currentRequest, configuration: config) {
-                            emitted = true
-                            continuation.yield(delta)
-                        }
-                    } catch {
-                        // Only retry server/response errors before any output. Cancellation,
-                        // transport failures and partial answers must never duplicate a request.
-                        let responseError: Bool
-                        switch error as? KKError {
-                        case .server, .unauthorized, .rateLimited, .streamFailed, .invalidResponse: responseError = true
-                        default: responseError = false
-                        }
-                        guard responseError, !Task.isCancelled, !emitted else { throw error }
+                    while true {
+                        do {
+                            for try await delta in streamOnce(request: currentRequest, configuration: config) {
+                                emitted = true
+                                continuation.yield(delta)
+                            }
+                            continuation.finish()
+                            return
+                        } catch {
+                            // Only retry server/response errors before any output. Cancellation,
+                            // transport failures and partial answers must never duplicate a request.
+                            let responseError: Bool
+                            switch error as? KKError {
+                            case .server, .unauthorized, .rateLimited, .streamFailed, .invalidResponse: responseError = true
+                            default: responseError = false
+                            }
+                            guard responseError, !Task.isCancelled, !emitted else { throw error }
 
-                        // If the provider explicitly rejects tool definitions, retry once without them.
-                        if let tools = currentRequest.tools, !tools.isEmpty, Self.isToolsRejection(error) {
-                            currentRequest.tools = nil
-                            try Task.checkCancellation()
-                            do {
-                                for try await delta in streamOnce(request: currentRequest, configuration: config) {
-                                    emitted = true
-                                    continuation.yield(delta)
-                                }
-                                continuation.finish()
-                                return
-                            } catch {
-                                guard !Task.isCancelled, !emitted,
-                                      config.retryWithoutReasoning, config.reasoningEffort != nil else { throw error }
+                            // If the provider explicitly rejects tool definitions, retry once without them.
+                            if !triedWithoutTools, let tools = currentRequest.tools, !tools.isEmpty, Self.isToolsRejection(error) {
+                                triedWithoutTools = true
+                                currentRequest.tools = nil
+                                try Task.checkCancellation()
+                                continue
+                            }
+
+                            if !triedWithoutReasoning, config.retryWithoutReasoning, config.reasoningEffort != nil {
+                                triedWithoutReasoning = true
                                 await config.onReasoningFailure?()
                                 try Task.checkCancellation()
                                 config.reasoningEffort = nil
-                                for try await delta in streamOnce(request: currentRequest, configuration: config) {
-                                    continuation.yield(delta)
-                                }
-                                continuation.finish()
-                                return
+                                continue
                             }
-                        }
 
-                        guard config.retryWithoutReasoning, config.reasoningEffort != nil else { throw error }
-                        await config.onReasoningFailure?()
-                        try Task.checkCancellation()
-                        config.reasoningEffort = nil
-                        for try await delta in streamOnce(request: currentRequest, configuration: config) {
-                            continuation.yield(delta)
+                            guard Self.isRetryableProviderError(error), budget.consume() else { throw error }
+                            providerRetryAttempt += 1
+                            try Task.checkCancellation()
+                            try await retryDelay(providerRetryAttempt)
+                            try Task.checkCancellation()
                         }
                     }
-                    continuation.finish()
                 } catch {
                     continuation.finish(throwing: error)
                 }
@@ -263,6 +294,15 @@ struct OpenAICompatibleClient: Sendable {
         return (emitted, answer, toolCalls)
     }
 
+    private static func isRetryableProviderError(_ error: Error) -> Bool {
+        switch error as? KKError {
+        case .server, .rateLimited, .invalidResponse, .streamFailed:
+            return true
+        default:
+            return false
+        }
+    }
+
     private static func isToolsRejection(_ error: Error) -> Bool {
         guard case .server(let status, let message) = error as? KKError,
               [400, 422].contains(status),
@@ -279,11 +319,30 @@ struct OpenAICompatibleClient: Sendable {
     }
 
     private func serverError(status: Int, body: Data) -> KKError {
-        let message = (try? JSONDecoder().decode(APIErrorResponse.self, from: body))?.error?.message
+        let message = Self.extractErrorMessage(from: body)
         switch status {
         case 401, 403: return .unauthorized
         case 429: return .rateLimited
         default: return .server(status: status, message: message)
         }
+    }
+
+    private static func extractErrorMessage(from body: Data) -> String? {
+        if let decoded = try? JSONDecoder().decode(APIErrorResponse.self, from: body),
+           let message = decoded.error?.message?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !message.isEmpty {
+            return message
+        }
+        if let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
+            for key in ["message", "detail", "error"] {
+                if let text = object[key] as? String {
+                    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty { return String(trimmed.prefix(240)) }
+                }
+            }
+        }
+        let plain = String(decoding: body, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !plain.isEmpty, !plain.hasPrefix("<"), plain.count <= 240 else { return nil }
+        return plain
     }
 }

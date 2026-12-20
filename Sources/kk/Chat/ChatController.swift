@@ -390,6 +390,7 @@ final class ChatController: ObservableObject {
             }
             do {
                 var workingMessages = requestMessages
+                let retryBudget = ProviderRetryBudget()
                 for round in 0...Self.maxToolRounds {
                     try Task.checkCancellation()
                     let roundTools = (round < Self.maxToolRounds && !activeTools.isEmpty) ? activeTools : nil
@@ -412,7 +413,7 @@ final class ChatController: ObservableObject {
                         activityBase = 0
                     }
 
-                    for try await delta in apiClient.streamCompletion(request: roundRequest, configuration: configuration) {
+                    for try await delta in apiClient.streamCompletion(request: roundRequest, configuration: configuration, retryBudget: retryBudget) {
                         try Task.checkCancellation()
                         guard let self, self.activeGenerationID == generationID else { return }
                         if let index = self.messages.firstIndex(where: { $0.id == assistantID }) {
@@ -795,6 +796,7 @@ final class ChatController: ObservableObject {
                             firstImage: nil,
                             systemPrompt: self.systemPrompt(screens: self.preferences.screenAnnotationsEnabled && revised[userIndex].screenData != nil ? 1 + revised[userIndex].additionalScreenData.count : 0)
                         )
+                        let retryBudget = ProviderRetryBudget()
                         for round in 0...Self.maxToolRounds {
                             try Task.checkCancellation()
                             let roundTools = (round < Self.maxToolRounds && !activeTools.isEmpty) ? activeTools : nil
@@ -809,7 +811,7 @@ final class ChatController: ObservableObject {
                                 preview[answerIndex] = answer
                                 self.revisionPreview = preview
                             }
-                            for try await delta in apiClient.streamCompletion(request: request, configuration: configuration) {
+                            for try await delta in apiClient.streamCompletion(request: request, configuration: configuration, retryBudget: retryBudget) {
                                 try Task.checkCancellation()
                                 guard self.revisionID == id else { return }
                                 if Self.applyStreamDelta(

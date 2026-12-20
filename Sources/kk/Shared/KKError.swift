@@ -29,9 +29,9 @@ enum KKError: LocalizedError, Equatable {
         case .unauthorized:
             "The API rejected your credentials."
         case .rateLimited:
-            "The API rate limit was reached."
-        case .server:
-            "The provider returned an error."
+            "The API rate limit was reached (HTTP 429)."
+        case .server(let status, _):
+            Self.serverDescription(status: status)
         case .invalidResponse:
             "The provider returned an invalid response."
         case .revisionAssessmentFailed:
@@ -62,5 +62,13 @@ enum KKError: LocalizedError, Equatable {
         default:
             nil
         }
+    }
+
+    private static func serverDescription(status: Int) -> String {
+        let reason = HTTPURLResponse.localizedString(forStatusCode: status).trimmingCharacters(in: .whitespacesAndNewlines)
+        if reason.isEmpty || reason.lowercased() == "no error" {
+            return "The provider returned HTTP \(status)."
+        }
+        return "The provider returned HTTP \(status) (\(reason))."
     }
 }
