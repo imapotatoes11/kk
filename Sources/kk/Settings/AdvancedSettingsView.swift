@@ -121,16 +121,17 @@ struct AdvancedSettingsView: View {
                 Toggle("Let the model point at your screen", isOn: $preferences.screenAnnotationsEnabled)
                 Group {
                     Toggle("Check mark placement before showing", isOn: $preferences.verifyScreenAnnotations)
-                    Picker("Mark color", selection: $preferences.screenMarkColor) {
+                    Picker("Preferred mark color", selection: $preferences.screenMarkColor) {
                         ForEach(ScreenMarkColor.allCases) { color in
-                            if let fixed = color.fixed {
-                                Label { Text(color.title) } icon: { Image(systemName: "circle.fill").foregroundStyle(fixed.color) }.tag(color)
-                            } else {
-                                Text(color.title).tag(color)
+                            Label {
+                                Text(color.title)
+                            } icon: {
+                                Image(systemName: "circle.fill").foregroundStyle(color.annotationColor.color)
                             }
+                            .tag(color)
                         }
                     }
-                    .help("Dynamic uses the colors the model picks (red by default) and shifts their hue, saturation, or brightness slightly where a mark would blend into what's behind it. Uncolored marks switch to blue when no shade of red stands out.")
+                    .help("Default color for marks without a semantic color (checkmarks stay green, X marks stay red, and model-chosen colors are kept). kk still shifts each mark's hue, saturation, or brightness slightly where it would blend into what's behind it.")
                     Stepper(value: $preferences.screenMarkTextScale, in: ScreenMarkStyle.textScales, step: 0.1) {
                         HStack {
                             Text("Mark text size")

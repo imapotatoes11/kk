@@ -243,7 +243,7 @@ final class Preferences: ObservableObject {
         generativeUIEnabled = defaults.bool(forKey: "generativeUIEnabled")
         screenAnnotationsEnabled = defaults.bool(forKey: "screenAnnotationsEnabled")
         verifyScreenAnnotations = defaults.object(forKey: "verifyScreenAnnotations") as? Bool ?? true
-        screenMarkColor = ScreenMarkColor(rawValue: defaults.string(forKey: "screenMarkColor") ?? "") ?? .dynamic
+        screenMarkColor = ScreenMarkColor(rawValue: defaults.string(forKey: "screenMarkColor") ?? "") ?? .red
         let textScale = defaults.object(forKey: "screenMarkTextScale") as? Double ?? 1
         screenMarkTextScale = min(ScreenMarkStyle.textScales.upperBound, max(ScreenMarkStyle.textScales.lowerBound, textScale))
         let lineWidth = defaults.object(forKey: "screenMarkLineWidth") as? Double ?? 3
@@ -351,7 +351,7 @@ final class Preferences: ObservableObject {
         generativeUIEnabled = false
         screenAnnotationsEnabled = false
         verifyScreenAnnotations = true
-        screenMarkColor = .dynamic
+        screenMarkColor = .red
         screenMarkTextScale = 1
         screenMarkLineWidth = 3
     }

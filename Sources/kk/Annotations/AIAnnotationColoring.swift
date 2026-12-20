@@ -2,21 +2,18 @@ import AppKit
 import CoreGraphics
 import SwiftUI
 
-/// The color the model's marks are drawn in.
+/// The preferred default color for model marks that don't carry a semantic color.
 enum ScreenMarkColor: String, CaseIterable, Identifiable, Sendable {
-    /// The model's colors (red by default), with each shade nudged where it would blend into
-    /// what's behind a mark.
-    case dynamic
     case red, orange, yellow, green, blue, purple, white, black
 
     var id: Self { self }
-    var title: String { self == .dynamic ? "Dynamic" : rawValue.capitalized }
-    var fixed: AnnotationColor? { AnnotationColor(rawValue: rawValue) }
+    var title: String { rawValue.capitalized }
+    var annotationColor: AnnotationColor { AnnotationColor(rawValue: rawValue) ?? .red }
 }
 
 /// How the model's marks look. Kept in Settings → Advanced.
 struct ScreenMarkStyle: Equatable, Sendable {
-    var color: ScreenMarkColor = .dynamic
+    var color: ScreenMarkColor = .red
     /// Multiplies label and badge text.
     var textScale: CGFloat = 1
     /// Stroke width in points.
@@ -148,27 +145,32 @@ enum AIAnnotationColoring {
         return (best.shade, best.score)
     }
 
-    /// The shade a mark is drawn in on `background`. Marks the model colored keep their color
-    /// family; uncolored marks fall back to blue when no shade of red stands out.
-    static func shade(for color: AnnotationColor, chosen: Bool, on background: RGB) -> (color: AnnotationColor, shade: RGB) {
+    /// The shade a mark is drawn in on `background`. Semantic/model-colored marks keep their
+    /// color family; uncolored marks fall back to an alternate color when no shade stands out.
+    static func shade(for color: AnnotationColor, chosen: Bool, on background: RGB, preferred: AnnotationColor = Self.preferred) -> (color: AnnotationColor, shade: RGB) {
         let first = adjusted(color, on: background)
         if chosen || color != preferred || first.distinctness >= threshold { return (color, first.shade) }
-        let fallback = adjusted(alternate, on: background)
-        return fallback.distinctness > first.distinctness ? (alternate, fallback.shade) : (color, first.shade)
+        let fallbackColor: AnnotationColor = color == alternate ? Self.preferred : alternate
+        let fallback = adjusted(fallbackColor, on: background)
+        return fallback.distinctness > first.distinctness ? (fallbackColor, fallback.shade) : (color, first.shade)
     }
 
-    /// Applies `mode` to `marks`. Dynamic mode reads the area around each mark in its capture.
-    static func apply(_ mode: ScreenMarkColor, to marks: [AIAnnotation], images: [Int: CGImage]) -> [AIAnnotation] {
-        if let fixed = mode.fixed { return marks.map { var mark = $0; mark.color = fixed; mark.shade = nil; return mark } }
+    /// Applies `preferredColor` as the default for marks without a semantic color, then reads the
+    /// area around each mark in its capture to shift hue, saturation, or brightness for contrast.
+    static func apply(_ preferredColor: ScreenMarkColor, to marks: [AIAnnotation], images: [Int: CGImage]) -> [AIAnnotation] {
+        let fallback = preferredColor.annotationColor
         var samplers: [Int: Sampler] = [:]
         return marks.map { mark in
             var mark = mark
+            let semantic = mark.hasSemanticColor
+            let baseColor = semantic ? mark.color : fallback
+            mark.color = baseColor
             mark.shade = nil
             if let image = images[mark.display] {
                 let sampler = samplers[mark.display] ?? Sampler(image)
                 samplers[mark.display] = sampler
                 if let background = sampler?.average(around: mark) {
-                    let result = shade(for: mark.color, chosen: mark.colorChosen, on: background)
+                    let result = shade(for: baseColor, chosen: semantic, on: background, preferred: fallback)
                     mark.color = result.color
                     if result.shade != RGB(result.color) { mark.shade = result.shade }
                 }

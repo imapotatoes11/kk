@@ -95,7 +95,7 @@ final class AIAnnotationStore: ObservableObject {
         return (entry.messageID, matched)
     }
 
-    /// The entry's marks in the colors they're drawn in. Dynamic colors depend on the capture
+    /// The entry's marks in the colors they're drawn in. Contrast shifts depend on the capture
     /// under each mark, so the overlay, preview, check image, and chips all agree.
     func displayMarks(_ entry: Entry) -> [AIAnnotation] {
         let key = "\(markStyle.color.rawValue)|\(entry.marks.hashValue)"
@@ -107,10 +107,8 @@ final class AIAnnotationStore: ObservableObject {
 
     nonisolated static func colored(_ marks: [AIAnnotation], mode: ScreenMarkColor, images: [Data]) -> [AIAnnotation] {
         var decoded: [Int: CGImage] = [:]
-        if mode == .dynamic {
-            for index in Set(marks.map(\.display)) where index < images.count {
-                decoded[index] = ImageProcessor.cgImage(from: images[index])
-            }
+        for index in Set(marks.map(\.display)) where index < images.count {
+            decoded[index] = ImageProcessor.cgImage(from: images[index])
         }
         return AIAnnotationColoring.apply(mode, to: marks, images: decoded)
     }

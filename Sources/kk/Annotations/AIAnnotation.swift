@@ -44,13 +44,22 @@ struct AIAnnotation: Hashable, Sendable, Identifiable {
     var color: AnnotationColor
     var label: String?
     var step: Int?
-    /// Whether the model picked `color` itself, which dynamic coloring keeps.
+    /// Whether the model picked `color` itself, which contrast adjustment keeps.
     var colorChosen = false
-    /// The shade dynamic coloring adjusted `color` to, so the mark stands out from the screen.
+    /// The shade contrast adjustment moved `color` to, so the mark stands out from the screen.
     var shade: AIAnnotationColoring.RGB?
 
     /// The color the mark is drawn in.
     var paint: AIAnnotationColoring.RGB { shade ?? AIAnnotationColoring.RGB(color) }
+
+    /// Whether `color` comes from the model or from a shape with a semantic default (check/x).
+    var hasSemanticColor: Bool {
+        if colorChosen { return true }
+        switch shape {
+        case .check, .cross: return true
+        default: return false
+        }
+    }
 
     /// The default color family for a shape when the model didn't specify one.
     static func defaultColor(for shape: Shape) -> AnnotationColor {

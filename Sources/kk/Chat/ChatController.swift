@@ -1048,6 +1048,7 @@ final class ChatController: ObservableObject {
             diagrams: preferences.renderDiagrams,
             generativeUI: preferences.generativeUIEnabled,
             screenAnnotations: screens,
+            preferredMarkColor: preferences.screenMarkColor,
             customInstructions: preferences.customInstructions,
             webSearch: preferences.webSearchEnabled,
             pythonInterpreter: preferences.pythonInterpreterEnabled

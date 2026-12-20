@@ -727,19 +727,30 @@ final class ScreenMarkStyleTests: XCTestCase {
         let onRed = AIAnnotation(id: "1", display: 0, shape: .box(CGRect(x: 150, y: 300, width: 200, height: 300)), color: .red)
         let greenOnWhite = AIAnnotation(id: "2", display: 0, shape: .point(CGPoint(x: 800, y: 500)), color: .green, colorChosen: true)
         let chosenRedOnRed = AIAnnotation(id: "3", display: 0, shape: .box(CGRect(x: 150, y: 300, width: 200, height: 300)), color: .red, colorChosen: true)
-        let dynamic = AIAnnotationColoring.apply(.dynamic, to: [onRed, greenOnWhite, chosenRedOnRed], images: [0: image])
-        XCTAssertNotEqual(dynamic[0].paint, RGB(.red), "A mark on red changes shade")
-        XCTAssertNotEqual(dynamic[0].color, .green)
-        XCTAssertEqual(dynamic[1].color, .green, "The model's color is kept")
-        XCTAssertLessThanOrEqual(hueDistance(dynamic[1].paint, RGB(.green)), AIAnnotationColoring.maxHueShift + 0.5, "…as a shade of green")
-        XCTAssertEqual(AIAnnotationColoring.apply(.dynamic, to: [greenOnWhite.with(color: .blue)], images: [0: image])[0].paint, RGB(.blue),
+        let defaultRed = AIAnnotationColoring.apply(.red, to: [onRed, greenOnWhite, chosenRedOnRed], images: [0: image])
+        XCTAssertNotEqual(defaultRed[0].paint, RGB(.red), "A mark on red changes shade")
+        XCTAssertNotEqual(defaultRed[0].color, .green)
+        XCTAssertEqual(defaultRed[1].color, .green, "The model's color is kept")
+        XCTAssertLessThanOrEqual(hueDistance(defaultRed[1].paint, RGB(.green)), AIAnnotationColoring.maxHueShift + 0.5, "…as a shade of green")
+        XCTAssertEqual(AIAnnotationColoring.apply(.red, to: [greenOnWhite.with(color: .blue)], images: [0: image])[0].paint, RGB(.blue),
                        "Untouched where it already stands out")
-        XCTAssertEqual(dynamic[2].color, .red, "A chosen red stays red")
-        XCTAssertNotEqual(dynamic[2].paint, RGB(.red), "…in a shade that stands out")
-        let fixed = AIAnnotationColoring.apply(.blue, to: dynamic, images: [:])
-        XCTAssertEqual(fixed.map(\.color), [.blue, .blue, .blue])
-        XCTAssertEqual(fixed.map(\.paint), [RGB(.blue), RGB(.blue), RGB(.blue)])
-        XCTAssertEqual(AIAnnotationColoring.apply(.dynamic, to: [onRed], images: [:]).map(\.paint), [RGB(.red)], "Without a capture, red")
+        XCTAssertEqual(defaultRed[2].color, .red, "A chosen red stays red")
+        XCTAssertNotEqual(defaultRed[2].paint, RGB(.red), "…in a shade that stands out")
+
+        let check = AIAnnotation(id: "4", display: 0, shape: .check(CGPoint(x: 800, y: 500)), color: .green)
+        let cross = AIAnnotation(id: "5", display: 0, shape: .cross(CGPoint(x: 800, y: 500)), color: .red)
+        let uncoloredBox = AIAnnotation(id: "6", display: 0, shape: .box(CGRect(x: 700, y: 300, width: 100, height: 100)), color: .red)
+        let preferredBlue = AIAnnotationColoring.apply(.blue, to: [onRed, greenOnWhite, chosenRedOnRed, check, cross, uncoloredBox], images: [0: image])
+        XCTAssertEqual(preferredBlue[0].color, .blue, "Uncolored marks use preferred color")
+        XCTAssertEqual(preferredBlue[0].paint, RGB(.blue), "Blue stands out on red without shifting")
+        XCTAssertEqual(preferredBlue[1].color, .green, "Model-chosen colors stay intact")
+        XCTAssertEqual(preferredBlue[2].color, .red, "Model-chosen red stays red")
+        XCTAssertNotEqual(preferredBlue[2].paint, RGB(.red), "…and still shifts shade for contrast")
+        XCTAssertEqual(preferredBlue[3].color, .green, "Checkmarks keep their semantic green")
+        XCTAssertEqual(preferredBlue[4].color, .red, "X marks keep their semantic red")
+        XCTAssertEqual(preferredBlue[5].color, .blue, "Uncolored boxes take the preferred color")
+        XCTAssertEqual(AIAnnotationColoring.apply(.purple, to: [onRed, check, cross], images: [:]).map(\.paint),
+                       [RGB(.purple), RGB(.green), RGB(.red)], "Without a capture, preferred applies only to non-semantic marks")
     }
 
     func testModelColorNamesAndRoundTrip() {
@@ -752,6 +763,17 @@ final class ScreenMarkStyleTests: XCTestCase {
         let parsed = AIAnnotationParser.parse(AIAnnotationParser.json(for: marks))
         XCTAssertEqual(parsed?.map(\.colorChosen), [true, false])
         XCTAssertTrue(KKCopy.screenAnnotationGuidance(displays: 1).contains("\"color\""))
+        XCTAssertTrue(KKCopy.screenAnnotationGuidance(displays: 1, preferredColor: .purple).contains("preferred color (purple)"))
+    }
+
+    func testPreferredBlueShiftsOnBlueBackground() {
+        let context = CGContext(data: nil, width: 100, height: 100, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        context.setFillColor(AnnotationColor.blue.cgColor); context.fill(CGRect(x: 0, y: 0, width: 100, height: 100))
+        let blueImage = context.makeImage()!
+        let box = AIAnnotation(id: "1", display: 0, shape: .box(CGRect(x: 200, y: 200, width: 300, height: 300)), color: .red)
+        let styled = AIAnnotationColoring.apply(.blue, to: [box], images: [0: blueImage])
+        XCTAssertNotEqual(styled[0].paint, RGB(.blue), "Preferred blue still shifts for contrast on a blue background")
+        XCTAssertNotEqual(styled[0].color, .green, "Never falls back to green")
     }
 
     func testTextSizeAndLineWeightChangeTheDrawing() {
@@ -776,8 +798,11 @@ final class ScreenMarkStyleTests: XCTestCase {
 
     @MainActor
     func testPreferencesClampResetAndReachTheStore() throws {
-        let prefs = Preferences(defaults: UserDefaults(suiteName: UUID().uuidString)!)
-        XCTAssertEqual(prefs.screenMarkColor, .dynamic, "Dynamic by default")
+        let suite = UserDefaults(suiteName: UUID().uuidString)!
+        let prefs = Preferences(defaults: suite)
+        XCTAssertEqual(prefs.screenMarkColor, .red, "Red by default")
+        suite.set("dynamic", forKey: "screenMarkColor")
+        XCTAssertEqual(Preferences(defaults: suite).screenMarkColor, .red, "Legacy dynamic migrates to red")
         prefs.screenMarkTextScale = 9
         XCTAssertEqual(prefs.screenMarkTextScale, ScreenMarkStyle.textScales.upperBound)
         prefs.screenMarkLineWidth = 0
