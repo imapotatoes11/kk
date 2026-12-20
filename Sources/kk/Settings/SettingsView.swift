@@ -45,7 +45,7 @@ struct SettingsView: View {
         Group {
             switch selection.section {
             case .inference: inference
-            case .general: CustomizationView(preferences: preferences)
+            case .general: CustomizationView(preferences: preferences, placementManager: appState.placementModels)
             case .annotations: AnnotationsSettingsView(preferences: preferences)
             case .shortcuts: shortcuts
             case .advanced: AdvancedSettingsView(preferences: preferences)
