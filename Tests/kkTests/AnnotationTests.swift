@@ -474,4 +474,54 @@ extension AnnotationTests {
         XCTAssertEqual(dismisses, 1)
         XCTAssertEqual(document.annotations.count, 1)
     }
+
+    @MainActor
+    func testEnterSubmitsPromptWhenAnnotationsAreFocused() throws {
+        _ = NSApplication.shared
+        let prefs = Preferences(defaults: UserDefaults(suiteName: UUID().uuidString)!)
+        prefs.freezeScreen = false
+        let controller = AnnotationController(preferences: prefs)
+        controller.begin(on: try XCTUnwrap(NSScreen.main))
+        defer { controller.end() }
+        let image = try Self.image(width: 400, height: 300)
+        controller.receiveCapture(ScreenSnapshot(image: image, data: Data()))
+        let canvas = try XCTUnwrap(controller.canvasPanel)
+        let toolbar = try XCTUnwrap(controller.toolbarPanel)
+
+        var hasPrompt = false
+        var submits = 0
+        controller.onSubmit = {
+            guard hasPrompt else { return false }
+            submits += 1
+            return true
+        }
+
+        func keyEvent(window: NSWindow, code: UInt16, modifiers: NSEvent.ModifierFlags = [], isRepeat: Bool = false) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0,
+                                           windowNumber: window.windowNumber, context: nil, characters: "\r",
+                                           charactersIgnoringModifiers: "\r", isARepeat: isRepeat, keyCode: code))
+        }
+
+        // No prompt: Enter is not consumed and does not submit.
+        XCTAssertNotNil(controller.handleLocalKeyEvent(try keyEvent(window: canvas, code: 36)))
+        XCTAssertEqual(submits, 0)
+
+        // With prompt: Return and numpad Enter submit from both canvas and toolbar.
+        hasPrompt = true
+        XCTAssertNil(controller.handleLocalKeyEvent(try keyEvent(window: canvas, code: 36)))
+        XCTAssertEqual(submits, 1)
+        XCTAssertNil(controller.handleLocalKeyEvent(try keyEvent(window: toolbar, code: 76, modifiers: [.numericPad])))
+        XCTAssertEqual(submits, 2)
+
+        // Modified or repeating Enter does not submit.
+        XCTAssertNotNil(controller.handleLocalKeyEvent(try keyEvent(window: canvas, code: 36, modifiers: [.shift])))
+        XCTAssertNotNil(controller.handleLocalKeyEvent(try keyEvent(window: canvas, code: 36, isRepeat: true)))
+        XCTAssertEqual(submits, 2)
+
+        // Enter in the text popup itself is untouched by the annotation controller.
+        let popup = KKPanel(contentRect: CGRect(x: 0, y: 0, width: 200, height: 80), styleMask: [.borderless], backing: .buffered, defer: false)
+        controller.textPanel = popup
+        XCTAssertNotNil(controller.handleLocalKeyEvent(try keyEvent(window: popup, code: 36)))
+        XCTAssertEqual(submits, 2)
+    }
 }

@@ -29,15 +29,18 @@ struct AIAnnotation: Hashable, Sendable, Identifiable {
     enum Shape: Hashable, Sendable {
         case box(CGRect)
         case ellipse(CGRect)
-        case arrow(from: CGPoint, to: CGPoint)
+        case arrow(from: CGPoint, to: CGPoint, control: CGPoint? = nil)
         case point(CGPoint)
+        case check(CGPoint, size: CGFloat = 32)
+        case cross(CGPoint, size: CGFloat = 32)
+        case text(at: CGPoint, text: String)
     }
 
     var id: String
     /// The index of the screen capture in the question, starting at 0.
     var display: Int
     var shape: Shape
-    /// The color family the model asked for, or red.
+    /// The color family the model asked for, or the shape's default (green for check, red otherwise).
     var color: AnnotationColor
     var label: String?
     var step: Int?
@@ -49,21 +52,46 @@ struct AIAnnotation: Hashable, Sendable, Identifiable {
     /// The color the mark is drawn in.
     var paint: AIAnnotationColoring.RGB { shade ?? AIAnnotationColoring.RGB(color) }
 
+    /// The default color family for a shape when the model didn't specify one.
+    static func defaultColor(for shape: Shape) -> AnnotationColor {
+        if case .check = shape { return .green }
+        return .red
+    }
+
+    /// Text shown for this mark in compact chat chips.
+    var chipText: String? {
+        if let label, !label.isEmpty { return label }
+        if case .text(_, let text) = shape { return text }
+        return nil
+    }
+
     /// The area the shape covers, in normalized coordinates.
     var bounds: CGRect {
         switch shape {
-        case .box(let rect), .ellipse(let rect): rect
-        case .arrow(let from, let to): CGRect(x: min(from.x, to.x), y: min(from.y, to.y), width: abs(to.x - from.x), height: abs(to.y - from.y))
-        case .point(let point): CGRect(x: point.x, y: point.y, width: 0, height: 0)
+        case .box(let rect), .ellipse(let rect): return rect
+        case .arrow(let from, let to, let control):
+            if let control {
+                let xs = [from.x, control.x, to.x]
+                let ys = [from.y, control.y, to.y]
+                let minX = xs.min()!, maxX = xs.max()!
+                let minY = ys.min()!, maxY = ys.max()!
+                return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+            }
+            return CGRect(x: min(from.x, to.x), y: min(from.y, to.y), width: abs(to.x - from.x), height: abs(to.y - from.y))
+        case .point(let point): return CGRect(x: point.x, y: point.y, width: 0, height: 0)
+        case .check(let center, let size), .cross(let center, let size):
+            return CGRect(x: center.x - size / 2, y: center.y - size / 2, width: size, height: size)
+        case .text(let at, _):
+            return CGRect(x: at.x, y: at.y, width: 0, height: 0)
         }
     }
 
-    /// The spot the mark refers to: an arrow's tip, a point, or a shape's center.
+    /// The spot the mark refers to: an arrow's tip, a point/symbol/text anchor, or a shape's center.
     var target: CGPoint {
         switch shape {
         case .box(let rect), .ellipse(let rect): CGPoint(x: rect.midX, y: rect.midY)
-        case .arrow(_, let to): to
-        case .point(let point): point
+        case .arrow(_, let to, _): to
+        case .point(let point), .check(let point, _), .cross(let point, _), .text(let point, _): point
         }
     }
 
@@ -73,6 +101,9 @@ struct AIAnnotation: Hashable, Sendable, Identifiable {
         case .ellipse: "ellipse"
         case .arrow: "arrow"
         case .point: "point"
+        case .check: "check"
+        case .cross: "x"
+        case .text: "text"
         }
     }
 }
@@ -145,36 +176,92 @@ enum AIAnnotationParser {
     }
 
     private static func annotation(from item: [String: Any], index: Int) -> AIAnnotation? {
-        let kind = (item["kind"] ?? item["type"] ?? item["shape"]).flatMap { $0 as? String }?.lowercased() ?? ""
+        let kind = (item["kind"] ?? item["type"] ?? item["shape"]).flatMap { $0 as? String }?.lowercased()
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         var rect = rectangle(item["rect"] ?? item["box"] ?? item["bbox"] ?? item["bounds"] ?? item["region"])
         var from = point(item["from"] ?? item["start"] ?? item["tail"])
         var to = point(item["to"] ?? item["end"] ?? item["tip"] ?? item["head"])
+        var control = point(item["control"] ?? item["via"] ?? item["mid"] ?? item["cp"] ?? item["bend_point"])
         var single = point(item["point"] ?? item["at"] ?? item["center"] ?? item["position"])
+        var symbolSize = (item["size"] as? NSNumber).map { CGFloat($0.doubleValue) }
+            ?? (item["size"] as? String).flatMap { Double($0) }.map { CGFloat($0) }
         // Coordinates given as 0–1 fractions scale up before any shape is derived from them.
-        let values = [rect.map { [$0.minX, $0.minY, $0.maxX, $0.maxY] }, from.map { [$0.x, $0.y] }, to.map { [$0.x, $0.y] }, single.map { [$0.x, $0.y] }]
-            .compactMap { $0 }.flatMap { $0 }
+        let values = [
+            rect.map { [$0.minX, $0.minY, $0.maxX, $0.maxY] },
+            from.map { [$0.x, $0.y] },
+            to.map { [$0.x, $0.y] },
+            control.map { [$0.x, $0.y] },
+            single.map { [$0.x, $0.y] }
+        ].compactMap { $0 }.flatMap { $0 }
         if !values.isEmpty, values.allSatisfy({ $0 >= 0 && $0 <= 1 }), values.contains(where: { $0 > 0 && $0 < 1 }) {
             let k = AIAnnotationGeometry.scale
             rect = rect.map { CGRect(x: $0.minX * k, y: $0.minY * k, width: $0.width * k, height: $0.height * k) }
             from = from.map { CGPoint(x: $0.x * k, y: $0.y * k) }
             to = to.map { CGPoint(x: $0.x * k, y: $0.y * k) }
+            control = control.map { CGPoint(x: $0.x * k, y: $0.y * k) }
             single = single.map { CGPoint(x: $0.x * k, y: $0.y * k) }
+            if let size = symbolSize, size > 0, size < 1 { symbolSize = size * k }
         }
+        let curveAmount: CGFloat? = {
+            if let number = item["curve"] as? NSNumber {
+                if CFGetTypeID(number) == CFBooleanGetTypeID() { return number.boolValue ? 0.25 : nil }
+                return CGFloat(number.doubleValue)
+            }
+            if let string = item["curve"] as? String, let parsed = Double(string) { return CGFloat(parsed) }
+            if let curved = item["curved"] as? Bool, curved { return 0.25 }
+            if let curved = item["curved"] as? NSNumber, curved.boolValue { return 0.25 }
+            return nil
+        }()
+        let noteText = (item["text"] ?? item["content"] ?? item["note"] ?? item["label"] ?? item["title"]).flatMap { $0 as? String }
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.flatMap { $0.isEmpty ? nil : String($0.prefix(200)) }
+        let label = (item["label"] ?? item["text"] ?? item["title"] ?? item["note"]).flatMap { $0 as? String }
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.flatMap { $0.isEmpty ? nil : String($0.prefix(60)) }
+        let defaultSymbolSize: CGFloat = 32
         var shape: AIAnnotation.Shape?
         switch kind {
         case "box", "rect", "rectangle", "highlight", "square", "outline", "frame":
             shape = rect.map { .box($0) }
         case "ellipse", "circle", "oval", "ring":
             shape = rect.map { .ellipse($0) } ?? single.map { .ellipse(CGRect(x: $0.x - 20, y: $0.y - 20, width: 40, height: 40)) }
-        case "arrow", "line", "pointer":
-            if let from, let to { shape = .arrow(from: from, to: to) }
-            else if let to = to ?? single { shape = .arrow(from: CGPoint(x: to.x - 60, y: to.y - 60), to: to) }
+        case "arrow", "line", "pointer", "curved_arrow", "curved-arrow", "curve", "arc":
+            let startPoint: CGPoint?
+            let endPoint: CGPoint?
+            if let from, let to { startPoint = from; endPoint = to }
+            else if let tip = to ?? single { startPoint = CGPoint(x: tip.x - 60, y: tip.y - 60); endPoint = tip }
+            else { startPoint = nil; endPoint = nil }
+            if let startPoint, let endPoint {
+                let implicitCurve = ["curved_arrow", "curved-arrow", "curve", "arc"].contains(kind) ? CGFloat(0.25) : nil
+                let resolvedControl = control ?? (curveAmount ?? implicitCurve).flatMap { curvedControl(from: startPoint, to: endPoint, amount: $0) }
+                shape = .arrow(from: startPoint, to: endPoint, control: resolvedControl)
+            }
         case "point", "pin", "dot", "marker", "spot", "click", "target":
             shape = (single ?? to ?? rect.map { CGPoint(x: $0.midX, y: $0.midY) }).map { .point($0) }
+        case "check", "checkmark", "tick", "correct", "ok", "pass":
+            if let center = single ?? to {
+                shape = .check(center, size: symbolSize ?? defaultSymbolSize)
+            } else if let rect {
+                shape = .check(CGPoint(x: rect.midX, y: rect.midY), size: max(rect.width, rect.height))
+            }
+        case "x", "cross", "xmark", "wrong", "incorrect", "error", "fail", "no":
+            if let center = single ?? to {
+                shape = .cross(center, size: symbolSize ?? defaultSymbolSize)
+            } else if let rect {
+                shape = .cross(CGPoint(x: rect.midX, y: rect.midY), size: max(rect.width, rect.height))
+            }
+        case "text", "note", "caption", "comment", "callout":
+            if let anchor = single ?? to ?? rect.map({ CGPoint(x: $0.midX, y: $0.midY) }), let noteText {
+                shape = .text(at: anchor, text: noteText)
+            }
         default:
             if let rect { shape = .box(rect) }
-            else if let from, let to { shape = .arrow(from: from, to: to) }
-            else if let single = single ?? to { shape = .point(single) }
+            else if let from, let to {
+                let resolvedControl = control ?? curveAmount.flatMap { curvedControl(from: from, to: to, amount: $0) }
+                shape = .arrow(from: from, to: to, control: resolvedControl)
+            }
+            else if let single = single ?? to {
+                if item["text"] != nil || item["content"] != nil, let noteText { shape = .text(at: single, text: noteText) }
+                else { shape = .point(single) }
+            }
         }
         guard var shape else { return nil }
         shape = sanitized(shape)
@@ -183,13 +270,28 @@ enum AIAnnotationParser {
             if let number = item["id"] as? NSNumber { return number.stringValue }
             return String(index + 1)
         }()
-        let label = (item["label"] ?? item["text"] ?? item["title"] ?? item["note"]).flatMap { $0 as? String }
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.flatMap { $0.isEmpty ? nil : String($0.prefix(60)) }
+        // For text marks, don't duplicate the note body as a separate pill label.
+        let resolvedLabel: String? = {
+            if case .text = shape { return nil }
+            return label
+        }()
         let requested = (item["color"] as? String).flatMap(annotationColor(named:))
         let display = ((item["display"] ?? item["screen"] ?? item["image"]) as? NSNumber)?.intValue ?? 0
         let step = (item["step"] as? NSNumber)?.intValue ?? (item["step"] as? String).flatMap { Int($0) }
-        return AIAnnotation(id: id, display: max(0, display), shape: shape, color: requested ?? .red, label: label,
+        return AIAnnotation(id: id, display: max(0, display), shape: shape,
+                            color: requested ?? AIAnnotation.defaultColor(for: shape), label: resolvedLabel,
                             step: step.flatMap { (1...99).contains($0) ? $0 : nil }, colorChosen: requested != nil)
+    }
+
+    private static func curvedControl(from a: CGPoint, to b: CGPoint, amount: CGFloat) -> CGPoint? {
+        guard abs(amount) > 0.001 else { return nil }
+        let dx = b.x - a.x, dy = b.y - a.y
+        let length = hypot(dx, dy)
+        guard length >= 6 else { return nil }
+        let clamped = max(-0.8, min(0.8, amount))
+        let mid = CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2)
+        let nx = -dy / length, ny = dx / length
+        return CGPoint(x: mid.x + nx * clamped * length, y: mid.y + ny * clamped * length)
     }
 
     /// A palette color from a model-written name, accepting common near-synonyms.
@@ -254,14 +356,24 @@ enum AIAnnotationParser {
             if r.height < minimum { r = r.insetBy(dx: 0, dy: (r.height - minimum) / 2) }
             return r
         }
+        func clampSymbol(_ size: CGFloat) -> CGFloat { min(120, max(18, size.rounded())) }
         switch shape {
         case .box(let rect): return .box(clamp(rect))
         case .ellipse(let rect): return .ellipse(clamp(rect))
-        case .arrow(let from, let to):
+        case .arrow(let from, let to, let control):
             let a = clamp(from), b = clamp(to)
             if hypot(b.x - a.x, b.y - a.y) < 6 { return .point(b) }
-            return .arrow(from: a, to: b)
+            let c = control.map(clamp)
+            // Treat a control point collinear with the midpoint as a straight arrow.
+            if let c {
+                let mid = CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2)
+                if hypot(c.x - mid.x, c.y - mid.y) < 2 { return .arrow(from: a, to: b, control: nil) }
+            }
+            return .arrow(from: a, to: b, control: c)
         case .point(let point): return .point(clamp(point))
+        case .check(let center, let size): return .check(clamp(center), size: clampSymbol(size))
+        case .cross(let center, let size): return .cross(clamp(center), size: clampSymbol(size))
+        case .text(let at, let text): return .text(at: clamp(at), text: text)
         }
     }
 
@@ -317,13 +429,23 @@ enum AIAnnotationParser {
             var fields = ["\"id\": \"\(mark.id)\"", "\"kind\": \"\(mark.kindName)\""]
             switch mark.shape {
             case .box(let r), .ellipse(let r): fields.append("\"rect\": [\(number(r.minX)), \(number(r.minY)), \(number(r.maxX)), \(number(r.maxY))]")
-            case .arrow(let a, let b): fields.append("\"from\": [\(number(a.x)), \(number(a.y))], \"to\": [\(number(b.x)), \(number(b.y))]")
+            case .arrow(let a, let b, let c):
+                fields.append("\"from\": [\(number(a.x)), \(number(a.y))], \"to\": [\(number(b.x)), \(number(b.y))]")
+                if let c { fields.append("\"control\": [\(number(c.x)), \(number(c.y))]") }
             case .point(let p): fields.append("\"point\": [\(number(p.x)), \(number(p.y))]")
+            case .check(let p, let size), .cross(let p, let size):
+                fields.append("\"point\": [\(number(p.x)), \(number(p.y))]")
+                if abs(size - 32) >= 1 { fields.append("\"size\": \(number(size))") }
+            case .text(let p, let text):
+                fields.append("\"point\": [\(number(p.x)), \(number(p.y))]")
+                if let data = try? JSONEncoder().encode(text), let encoded = String(data: data, encoding: .utf8) {
+                    fields.append("\"text\": \(encoded)")
+                }
             }
             if let label = mark.label, let data = try? JSONEncoder().encode(label), let encoded = String(data: data, encoding: .utf8) {
                 fields.append("\"label\": \(encoded)")
             }
-            if mark.colorChosen || mark.color != .red { fields.append("\"color\": \"\(mark.color.rawValue)\"") }
+            if mark.colorChosen || mark.color != AIAnnotation.defaultColor(for: mark.shape) { fields.append("\"color\": \"\(mark.color.rawValue)\"") }
             if let step = mark.step { fields.append("\"step\": \(step)") }
             if mark.display != 0 { fields.append("\"display\": \(mark.display)") }
             return "    {" + fields.joined(separator: ", ") + "}"

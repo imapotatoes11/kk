@@ -68,7 +68,7 @@ struct ScreenAnnotationCard: View {
             }
             .controlSize(.small)
             .buttonStyle(.borderless)
-            let labeled = store.displayMarks(entry).filter { $0.label != nil || $0.step != nil }
+            let labeled = store.displayMarks(entry).filter { $0.chipText != nil || $0.step != nil }
             if !labeled.isEmpty {
                 ScrollView(.horizontal) {
                     HStack(spacing: 6) {
@@ -117,9 +117,9 @@ struct ScreenAnnotationCard: View {
 
     private func chip(_ mark: AIAnnotation, visible: Bool) -> some View {
         HStack(spacing: 5) {
-            Circle().fill(mark.paint.color).frame(width: 8, height: 8)
+            chipIcon(mark)
             if let step = mark.step { Text("\(step)").font(.system(size: 11, weight: .bold)).monospacedDigit() }
-            if let label = mark.label { Text(label).font(.system(size: 11)).lineLimit(1) }
+            if let text = mark.chipText { Text(text).font(.system(size: 11)).lineLimit(1).truncationMode(.tail).frame(maxWidth: 180) }
         }
         .padding(.horizontal, 8)
         .frame(height: 22)
@@ -128,7 +128,20 @@ struct ScreenAnnotationCard: View {
             guard visible else { return }
             store.highlight(hovering ? mark.id : nil)
         }
-        .help(visible ? "Highlight this mark on screen" : (mark.label ?? ""))
+        .help(visible ? "Highlight this mark on screen" : (mark.chipText ?? ""))
+    }
+
+    @ViewBuilder private func chipIcon(_ mark: AIAnnotation) -> some View {
+        switch mark.shape {
+        case .check:
+            Image(systemName: "checkmark").font(.system(size: 9, weight: .bold)).foregroundStyle(mark.paint.color)
+        case .cross:
+            Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).foregroundStyle(mark.paint.color)
+        case .text:
+            Image(systemName: "text.bubble.fill").font(.system(size: 9)).foregroundStyle(mark.paint.color)
+        default:
+            Circle().fill(mark.paint.color).frame(width: 8, height: 8)
+        }
     }
 
     private var unreadable: some View {

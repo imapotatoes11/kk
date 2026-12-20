@@ -197,14 +197,98 @@ final class ScreenAnnotationRenderingTests: XCTestCase {
         let base = image(width: 1600, height: 1000, gray: 0.2)
         let marks = [AIAnnotation(id: "7", display: 0, shape: .arrow(from: CGPoint(x: 100, y: 100), to: CGPoint(x: 500, y: 500)), color: .red, label: "Here")]
         let drawn = try XCTUnwrap(AIAnnotationRenderer.verificationImage(marks, on: base, displayWidth: 800))
-        let margin = Int((26 * AIAnnotationRenderer.imageScale(imageWidth: 1600, points: 800)).rounded())
-        XCTAssertEqual(drawn.width, 1600 + margin)
-        XCTAssertEqual(drawn.height, 1000 + margin)
-        XCTAssertGreaterThan(color(drawn, x: 2, yFromTop: 2).redComponent, 0.9, "The ruler margin is white")
+        // Keep the exact original dimensions so verification never shifts the model's coordinate frame.
+        XCTAssertEqual(drawn.width, 1600)
+        XCTAssertEqual(drawn.height, 1000)
+        // Untouched interior pixel remains dark gray; top-left area contains the ruler overlay pill/ticks.
+        XCTAssertLessThan(color(drawn, x: 850, yFromTop: 750).redComponent, 0.35)
+        let hasRulerInk = stride(from: 0, to: 120, by: 2).contains { y in
+            stride(from: 100, to: 220, by: 2).contains { x in color(drawn, x: x, yFromTop: y).redComponent > 0.7 }
+        }
+        XCTAssertTrue(hasRulerInk, "Ruler labels/ticks are overlaid directly on the capture")
         if let directory = ProcessInfo.processInfo.environment["KK_RENDER_DIR"] {
             try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
             try NSBitmapImageRep(cgImage: drawn).representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: directory).appendingPathComponent("marks-verification.png"))
         }
+    }
+
+    func testEnhancedShapesParseRoundTripAndRender() throws {
+        let json = """
+        {"annotations": [
+          {"id": "c1", "kind": "check", "point": [200, 300]},
+          {"id": "x1", "kind": "x", "point": [400, 300], "size": 44},
+          {"id": "t1", "kind": "text", "point": [600, 300], "text": "Fix this sign\\nShould be +", "color": "blue"},
+          {"id": "a1", "kind": "arrow", "from": [150, 700], "to": [850, 700], "control": [500, 520], "label": "Link"},
+          {"id": "a2", "kind": "curved_arrow", "from": [100, 200], "to": [900, 200]},
+          {"id": "a3", "kind": "arrow", "from": [0.1, 0.2], "to": [0.8, 0.4], "control": [0.4, 0.1]}
+        ]}
+        """
+        let marks = try XCTUnwrap(AIAnnotationParser.parse(json))
+        XCTAssertEqual(marks.count, 6)
+        XCTAssertEqual(marks[0].shape, .check(CGPoint(x: 200, y: 300), size: 32))
+        XCTAssertEqual(marks[0].color, .green, "Checks default to green")
+        XCTAssertFalse(marks[0].colorChosen)
+        XCTAssertEqual(marks[1].shape, .cross(CGPoint(x: 400, y: 300), size: 44))
+        XCTAssertEqual(marks[1].color, .red, "X marks default to red")
+        XCTAssertEqual(marks[2].shape, .text(at: CGPoint(x: 600, y: 300), text: "Fix this sign\nShould be +"))
+        XCTAssertNil(marks[2].label, "Text marks don't duplicate their body as a pill label")
+        XCTAssertEqual(marks[2].chipText, "Fix this sign\nShould be +")
+        XCTAssertEqual(marks[3].shape, .arrow(from: CGPoint(x: 150, y: 700), to: CGPoint(x: 850, y: 700), control: CGPoint(x: 500, y: 520)))
+        if case .arrow(_, _, let control) = marks[4].shape {
+            XCTAssertNotNil(control, "curved_arrow generates a bend point automatically")
+        } else {
+            return XCTFail("Expected curved arrow")
+        }
+        XCTAssertEqual(marks[5].shape, .arrow(from: CGPoint(x: 100, y: 200), to: CGPoint(x: 800, y: 400), control: CGPoint(x: 400, y: 100)),
+                       "Fractional coordinates scale control points too")
+
+        // Round-trip serialization preserves curved arrows, text, check/x sizes, and colorChosen.
+        let roundTripped = try XCTUnwrap(AIAnnotationParser.parse(AIAnnotationParser.json(for: marks)))
+        XCTAssertEqual(roundTripped, marks)
+
+        // Render all enhanced shapes onto a blank canvas and verify every mark draws visible ink.
+        let base = image(width: 1200, height: 800, gray: 1)
+        let drawn = try XCTUnwrap(AIAnnotationRenderer.preview(marks, on: base, displayWidth: 1200))
+        if let directory = ProcessInfo.processInfo.environment["KK_RENDER_DIR"] {
+            try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+            try NSBitmapImageRep(cgImage: drawn).representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: directory).appendingPathComponent("marks-enhanced.png"))
+        }
+        func hasColor(in rect: CGRect, matching predicate: (NSColor) -> Bool) -> Bool {
+            stride(from: Int(rect.minY), to: Int(rect.maxY), by: 2).contains { y in
+                stride(from: Int(rect.minX), to: Int(rect.maxX), by: 2).contains { x in
+                    predicate(color(drawn, x: x, yFromTop: y))
+                }
+            }
+        }
+        XCTAssertTrue(hasColor(in: CGRect(x: 200, y: 200, width: 80, height: 80)) { $0.greenComponent > 0.6 && $0.redComponent < 0.45 }, "Checkmark renders in green")
+        XCTAssertTrue(hasColor(in: CGRect(x: 440, y: 200, width: 80, height: 80)) { $0.redComponent > 0.7 && $0.greenComponent < 0.45 }, "X mark renders in red")
+        XCTAssertTrue(hasColor(in: CGRect(x: 640, y: 200, width: 160, height: 80)) { $0.blueComponent > 0.7 && $0.redComponent < 0.4 }, "Text note renders in blue")
+        // Curved arrow apex at t=0.5 between (150,700) and (850,700) with control (500,520) is y = 610.
+        XCTAssertTrue(hasColor(in: CGRect(x: 560, y: 470, width: 80, height: 40)) { $0.redComponent > 0.7 && $0.greenComponent < 0.45 }, "Curved arrow arcs through its midpoint")
+
+        // Connector geometry supports check, cross, and text shapes.
+        let display = CGRect(x: 0, y: 0, width: 1200, height: 800)
+        let source = CGRect(x: 40, y: 200, width: 120, height: 24)
+        for mark in [marks[0], marks[1], marks[2]] {
+            XCTAssertNotNil(AIAnnotationConnectorGeometry.arrow(from: source, to: mark, displayFrame: display))
+        }
+
+        // Footprints cover the curved arrow's apex rather than just the straight chord.
+        let footprints = AIAnnotationRenderer.footprints([marks[3]], size: display.size)
+        let apexCG = AIAnnotationGeometry.point(CGPoint(x: 500, y: 610), in: display.size)
+        XCTAssertTrue(footprints.contains { $0.contains(apexCG) })
+
+        // Text note layout does not emit a duplicate pill label.
+        let layout = AIAnnotationRenderer.layout([marks[2]], size: display.size, style: .init())
+        XCTAssertNotNil(layout.shapes["t1"])
+        XCTAssertNil(layout.labels["t1"])
+
+        // System guidance advertises the new kinds.
+        let guidance = KKCopy.screenAnnotationGuidance(displays: 1)
+        XCTAssertTrue(guidance.contains("\"check\""))
+        XCTAssertTrue(guidance.contains("\"x\""))
+        XCTAssertTrue(guidance.contains("\"text\""))
+        XCTAssertTrue(guidance.contains("\"control\""))
     }
 
     func testLabelsStayOnCanvasAndApart() {

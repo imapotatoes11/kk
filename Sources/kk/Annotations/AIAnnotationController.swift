@@ -99,6 +99,8 @@ final class AIAnnotationController {
         panel.collectionBehavior = [.fullScreenAuxiliary, .ignoresCycle, .stationary]
         panel.setAccessibilityElement(false)
         let view = AIAnnotationOverlayView(marks: marks, markStyle: store.markStyle)
+        view.frame = CGRect(origin: .zero, size: screen.frame.size)
+        view.autoresizingMask = [.width, .height]
         view.highlighted = store.highlightedIDs
         panel.contentView = view
         panel.setFrame(screen.frame, display: false)
@@ -276,6 +278,7 @@ final class AIAnnotationController {
                 panel.collectionBehavior = [.fullScreenAuxiliary, .ignoresCycle, .stationary]
                 panel.setAccessibilityElement(false)
                 let view = AIAnnotationConnectorOverlayView(frame: CGRect(origin: .zero, size: screen.frame.size))
+                view.autoresizingMask = [.width, .height]
                 view.screenOrigin = screen.frame.origin
                 view.lineWidth = lineWidth
                 view.arrows = arrows

@@ -24,6 +24,7 @@ final class AnnotationController {
     private(set) var isActive = false
     var onActiveChange: ((Bool) -> Void)?
     var onFocusPopup: (() -> Void)?
+    var onSubmit: (() -> Bool)?
     /// Whether showing the canvas for a new capture also returns keyboard focus to the popup.
     var focusesPopupOnCapture = true
     var onDismiss: (() -> Void)?
@@ -66,32 +67,8 @@ final class AnnotationController {
         canvas.onFocus = { [weak overlay, weak canvas] in overlay?.makeKey(); if let canvas { overlay?.makeFirstResponder(canvas) } }
         overlay.onEscape = { [weak self] in self?.onDismiss?() }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged, .leftMouseDown]) { [weak self] event in
-            guard let self, self.isActive, !self.suspended, !self.document.isPreparing else { return event }
-            guard let eventWindow = event.window ?? NSApp.keyWindow else { self.shiftDetector.reset(); return event }
-            guard eventWindow === self.textPanel || eventWindow === self.canvasPanel || eventWindow === self.toolbarPanel else { self.shiftDetector.reset(); return event }
-            if event.type == .leftMouseDown { self.shiftDetector.reset(); return event }
-            if event.type == .flagsChanged {
-                guard eventWindow === self.textPanel, self.preferences.annotationReturnKey == .doubleShift,
-                      [56, 60].contains(event.keyCode) else { self.shiftDetector.reset(); return event }
-                let flags = event.modifierFlags.intersection(AnnotationShortcut.modifierMask)
-                if self.shiftDetector.changed(isDown: flags.contains(.shift), onlyShift: flags.subtracting(.shift).isEmpty, time: event.timestamp) {
-                    self.focusDrawing(); return nil
-                }
-                return event
-            }
-            self.shiftDetector.reset()
-            if eventWindow === self.textPanel {
-                if self.preferences.annotationReturnKey == .shortcut,
-                   self.preferences.annotationBindings["annotate"]?.matches(event) == true {
-                    self.focusDrawing(); return nil
-                }
-                return event
-            }
-            if event.keyCode == 53 { self.onDismiss?(); return nil }
-            if self.canvas?.handleDeleteShortcut(event) == true { return nil }
-            if self.preferences.annotationBindings["focus"]?.matches(event) == true { self.onFocusPopup?(); return nil }
-            if self.handleToolShortcut(event) { return nil }
-            return event
+            guard let self else { return event }
+            return self.handleLocalKeyEvent(event)
         }
         overlay.acceptsMouseMovedEvents = true
         overlay.isOpaque = false
@@ -166,6 +143,38 @@ final class AnnotationController {
         let overlapsChat = textPanel.map { toolbarPanel.frame.intersects($0.frame) } ?? false
         toolbarPanel.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + (overlapsChat ? 3 : 1))
         colorPicker.updatePosition()
+    }
+
+    func handleLocalKeyEvent(_ event: NSEvent) -> NSEvent? {
+        guard isActive, !suspended, !document.isPreparing else { return event }
+        guard let eventWindow = event.window ?? NSApp.keyWindow else { shiftDetector.reset(); return event }
+        guard eventWindow === textPanel || eventWindow === canvasPanel || eventWindow === toolbarPanel else { shiftDetector.reset(); return event }
+        if event.type == .leftMouseDown { shiftDetector.reset(); return event }
+        if event.type == .flagsChanged {
+            guard eventWindow === textPanel, preferences.annotationReturnKey == .doubleShift,
+                  [56, 60].contains(event.keyCode) else { shiftDetector.reset(); return event }
+            let flags = event.modifierFlags.intersection(AnnotationShortcut.modifierMask)
+            if shiftDetector.changed(isDown: flags.contains(.shift), onlyShift: flags.subtracting(.shift).isEmpty, time: event.timestamp) {
+                focusDrawing(); return nil
+            }
+            return event
+        }
+        shiftDetector.reset()
+        if eventWindow === textPanel {
+            if preferences.annotationReturnKey == .shortcut,
+               preferences.annotationBindings["annotate"]?.matches(event) == true {
+                focusDrawing(); return nil
+            }
+            return event
+        }
+        if event.keyCode == 53 { onDismiss?(); return nil }
+        if [36, 76].contains(event.keyCode), !event.isARepeat,
+           event.modifierFlags.intersection(AnnotationShortcut.modifierMask).isEmpty,
+           onSubmit?() == true { return nil }
+        if canvas?.handleDeleteShortcut(event) == true { return nil }
+        if preferences.annotationBindings["focus"]?.matches(event) == true { onFocusPopup?(); return nil }
+        if handleToolShortcut(event) { return nil }
+        return event
     }
 
     @discardableResult

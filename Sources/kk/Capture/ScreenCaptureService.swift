@@ -91,6 +91,7 @@ struct ScreenCaptureService: Sendable {
         let configuration = SCStreamConfiguration()
         configuration.showsCursor = false
         configuration.queueDepth = 1
+        configuration.captureResolution = .best
 
         // Preserve native pixels for a crisp frozen backdrop; only the submitted JPEG is resized.
         configuration.width = max(1, Int((filter.contentRect.width * CGFloat(filter.pointPixelScale)).rounded()))

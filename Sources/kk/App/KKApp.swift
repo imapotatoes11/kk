@@ -112,6 +112,11 @@ final class AppState: ObservableObject {
         annotations.onFocusPopup = { [weak self] in
             self?.panelController.panel?.focusPrompt()
         }
+        annotations.onSubmit = { [weak self] in
+            guard let self, self.chat.canSend, self.chat.hasPromptText else { return false }
+            self.chat.submit()
+            return true
+        }
         annotations.onEmptyCanvasClick = { [weak self] in
             guard let self, !self.chat.hasSubmitted, self.chat.pendingAttachments.isEmpty,
                   self.chat.prompt.trimmingCharacters(in: .whitespacesAndNewlines).count <= 2 else { return false }

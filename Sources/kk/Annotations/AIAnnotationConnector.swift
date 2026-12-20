@@ -34,10 +34,10 @@ enum AIAnnotationConnectorGeometry {
         let targetScreen = AIAnnotationGeometry.screenRect(targetLocal, display: displayFrame)
         let targetCenter: CGPoint = {
             switch mark.shape {
-            case .arrow(_, let to):
+            case .arrow(_, let to, _):
                 let tip = AIAnnotationGeometry.point(to, in: displayFrame.size)
                 return CGPoint(x: displayFrame.minX + tip.x, y: displayFrame.minY + tip.y)
-            case .point(let p):
+            case .point(let p), .check(let p, _), .cross(let p, _), .text(let p, _):
                 let center = AIAnnotationGeometry.point(p, in: displayFrame.size)
                 return CGPoint(x: displayFrame.minX + center.x, y: displayFrame.minY + center.y)
             case .box, .ellipse:
@@ -150,6 +150,17 @@ enum AIAnnotationConnectorGeometry {
         case .point:
             let radius = 14 + padding
             return CGPoint(x: targetCenter.x + ux * radius, y: targetCenter.y + uy * radius)
+        case .check, .cross:
+            let radius = max(14, targetScreen.width / 2) + padding
+            return CGPoint(x: targetCenter.x + ux * radius, y: targetCenter.y + uy * radius)
+        case .text:
+            let expanded = targetScreen.insetBy(dx: -padding, dy: -padding)
+            let halfW = max(1, expanded.width / 2)
+            let halfH = max(1, expanded.height / 2)
+            let tx = abs(ux) > 0.0001 ? halfW / abs(ux) : .greatestFiniteMagnitude
+            let ty = abs(uy) > 0.0001 ? halfH / abs(uy) : .greatestFiniteMagnitude
+            let t = min(tx, ty)
+            return CGPoint(x: targetCenter.x + ux * t, y: targetCenter.y + uy * t)
         case .arrow:
             return CGPoint(x: targetCenter.x + ux * (padding + 2), y: targetCenter.y + uy * (padding + 2))
         }
