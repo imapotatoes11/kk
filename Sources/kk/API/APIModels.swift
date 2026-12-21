@@ -298,7 +298,9 @@ struct AssistantDelta: Decodable {
     }
 }
 
-/// Accumulates streamed tool-call fragments by index into complete tool calls.
+/// Accumulates streamed tool-call fragments into complete tool calls.
+/// Handles providers (such as Gemini's OpenAI-compatible SSE endpoint) that omit or reuse
+/// `index: 0` across parallel tool calls, or repeat the full function `name` on follow-up chunks.
 struct ToolCallAccumulator: Sendable {
     private struct Partial {
         var id: String = ""
@@ -308,26 +310,61 @@ struct ToolCallAccumulator: Sendable {
         var extraContent: JSONValue? = nil
     }
 
-    private var partials: [Int: Partial] = [:]
+    private var entries: [Partial] = []
+    private var slotByIndex: [Int: Int] = [:]
 
     mutating func append(_ delta: APIToolCallDelta) {
-        var entry = partials[delta.index] ?? Partial()
+        let slot: Int
+        if let existingSlot = slotByIndex[delta.index] {
+            let existing = entries[existingSlot]
+            let hasDifferentID = delta.id.map { !$0.isEmpty && !existing.id.isEmpty && $0 != existing.id } ?? false
+            let startsAnotherCallAfterCompleteArgs = delta.name.map { !$0.isEmpty } == true
+                && !existing.name.isEmpty
+                && Self.isCompleteJSONObject(existing.arguments)
+            if hasDifferentID || startsAnotherCallAfterCompleteArgs {
+                slot = entries.count
+                entries.append(Partial())
+                slotByIndex[delta.index] = slot
+            } else {
+                slot = existingSlot
+            }
+        } else {
+            slot = entries.count
+            entries.append(Partial())
+            slotByIndex[delta.index] = slot
+        }
+
+        var entry = entries[slot]
         if let id = delta.id, !id.isEmpty { entry.id = id }
         if let type = delta.type, !type.isEmpty { entry.type = type }
-        if let name = delta.name, !name.isEmpty { entry.name += name }
+        if let name = delta.name, !name.isEmpty {
+            // Avoid doubling when a provider repeats the complete function name instead of streaming fragments.
+            if entry.name != name {
+                entry.name += name
+            }
+        }
         if let arguments = delta.arguments { entry.arguments += arguments }
         if let extraContent = delta.extraContent { entry.extraContent = extraContent }
-        partials[delta.index] = entry
+        entries[slot] = entry
     }
 
-    var isEmpty: Bool { partials.isEmpty }
+    var isEmpty: Bool { entries.isEmpty }
 
     func build() -> [APIToolCall] {
-        partials.keys.sorted().compactMap { index in
-            guard let entry = partials[index], !entry.name.isEmpty else { return nil }
-            let callID = entry.id.isEmpty ? "call_\(index)_\(UUID().uuidString.prefix(8))" : entry.id
+        entries.enumerated().compactMap { offset, entry in
+            guard !entry.name.isEmpty else { return nil }
+            let callID = entry.id.isEmpty ? "call_\(offset)_\(UUID().uuidString.prefix(8))" : entry.id
             return APIToolCall(id: callID, type: entry.type, name: entry.name, arguments: entry.arguments, extraContent: entry.extraContent)
         }
+    }
+
+    private static func isCompleteJSONObject(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("{"), trimmed.hasSuffix("}"),
+              let data = trimmed.data(using: .utf8) else {
+            return false
+        }
+        return (try? JSONSerialization.jsonObject(with: data)) is [String: Any]
     }
 }
 

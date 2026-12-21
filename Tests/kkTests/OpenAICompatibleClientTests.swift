@@ -211,4 +211,56 @@ final class OpenAICompatibleClientTests: XCTestCase {
         let google = try XCTUnwrap(extra["google"] as? [String: Any])
         XCTAssertEqual(google["thought_signature"] as? String, "sig_abc123")
     }
+
+    func testToolCallAccumulatorSplitsParallelCallsSharingIndexAndDeduplicatesRepeatedNames() throws {
+        // 1. Gemini-style parallel tool calls omitting/reusing index 0 with distinct IDs and thought signatures.
+        var parallel = ToolCallAccumulator()
+        let firstJSON = #"{"id":"call_1","type":"function","extra_content":{"google":{"thought_signature":"sig_1"}},"function":{"name":"web_search","arguments":"{\"query\":\"sparkle\"}"}}"#
+        let secondJSON = #"{"id":"call_2","type":"function","extra_content":{"google":{"thought_signature":"sig_2"}},"function":{"name":"web_search","arguments":"{\"query\":\"dflash\"}"}}"#
+        parallel.append(try JSONDecoder().decode(APIToolCallDelta.self, from: Data(firstJSON.utf8)))
+        parallel.append(try JSONDecoder().decode(APIToolCallDelta.self, from: Data(secondJSON.utf8)))
+        let calls = parallel.build()
+        XCTAssertEqual(calls.count, 2)
+        XCTAssertEqual(calls.map(\.id), ["call_1", "call_2"])
+        XCTAssertEqual(calls.map(\.function.name), ["web_search", "web_search"])
+        XCTAssertEqual(calls.map(\.function.arguments), [#"{"query":"sparkle"}"#, #"{"query":"dflash"}"#])
+        XCTAssertNotEqual(calls[0].extraContent, calls[1].extraContent)
+
+        // 2. Parallel tool calls with no ID and same index 0 split once prior arguments form a complete JSON object.
+        var noIDs = ToolCallAccumulator()
+        noIDs.append(APIToolCallDelta(index: 0, name: "web_search", arguments: #"{"query":"one"}"#))
+        noIDs.append(APIToolCallDelta(index: 0, name: "web_search", arguments: #"{"query":"two"}"#))
+        let noIDCalls = noIDs.build()
+        XCTAssertEqual(noIDCalls.count, 2)
+        XCTAssertEqual(noIDCalls.map(\.function.name), ["web_search", "web_search"])
+
+        // 3. Repeated full name across fragments of a single call is not doubled.
+        var repeated = ToolCallAccumulator()
+        repeated.append(APIToolCallDelta(index: 0, id: "call_r", name: "web_search", arguments: #"{"query":""#))
+        repeated.append(APIToolCallDelta(index: 0, id: "call_r", name: "web_search", arguments: #"swift"}"#))
+        let repeatedCalls = repeated.build()
+        XCTAssertEqual(repeatedCalls.count, 1)
+        XCTAssertEqual(repeatedCalls[0].function.name, "web_search")
+        XCTAssertEqual(repeatedCalls[0].function.arguments, #"{"query":"swift"}"#)
+
+        // 4. Standard incremental OpenAI-style name + argument fragments still assemble normally.
+        var incremental = ToolCallAccumulator()
+        incremental.append(APIToolCallDelta(index: 0, id: "call_inc", name: "web_", arguments: ""))
+        incremental.append(APIToolCallDelta(index: 0, name: "search", arguments: #"{"que"#))
+        incremental.append(APIToolCallDelta(index: 0, arguments: #"ry":"kk"}"#))
+        let incCalls = incremental.build()
+        XCTAssertEqual(incCalls.count, 1)
+        XCTAssertEqual(incCalls[0].function.name, "web_search")
+        XCTAssertEqual(incCalls[0].function.arguments, #"{"query":"kk"}"#)
+
+        // 5. Follow-up fragments after a split route to the new slot.
+        var splitFollowUp = ToolCallAccumulator()
+        splitFollowUp.append(APIToolCallDelta(index: 0, id: "c1", name: "web_search", arguments: #"{"query":"a"}"#))
+        splitFollowUp.append(APIToolCallDelta(index: 0, id: "c2", name: "web_search", arguments: #"{"query":"#))
+        splitFollowUp.append(APIToolCallDelta(index: 0, arguments: #""b"}"#))
+        let followUpCalls = splitFollowUp.build()
+        XCTAssertEqual(followUpCalls.count, 2)
+        XCTAssertEqual(followUpCalls[0].function.arguments, #"{"query":"a"}"#)
+        XCTAssertEqual(followUpCalls[1].function.arguments, #"{"query":"b"}"#)
+    }
 }
