@@ -168,4 +168,47 @@ final class OpenAICompatibleClientTests: XCTestCase {
         XCTAssertTrue(KKError.rateLimited.errorDescription?.contains("HTTP 429") == true)
         XCTAssertTrue(KKError.server(status: 503, message: nil).errorDescription?.contains("HTTP 503") == true)
     }
+
+    func testBadRequestDoesNotRetryAndExtractsGeminiArrayError() async {
+        let geminiError = "[{\"error\":{\"code\":400,\"message\":\"Function call is missing a thought_signature\",\"status\":\"INVALID_ARGUMENT\"}}]"
+        RetryStubProtocol.configure([(400, geminiError), (200, "")])
+        let (client, session) = makeRetryClient()
+        defer { session.invalidateAndCancel() }
+        let config = APIConfiguration(baseURL: "https://example.test/v1", apiKey: "", model: "gemini-2.5-flash")
+        do {
+            for try await _ in client.streamCompletion(request: .init(model: "gemini-2.5-flash", messages: [], stream: true), configuration: config) {}
+            XCTFail("Expected HTTP 400 error")
+        } catch let error as KKError {
+            XCTAssertEqual(RetryStubProtocol.attempts, 1, "HTTP 400 must not burn 5 retries")
+            XCTAssertEqual(error, .server(status: 400, message: "Function call is missing a thought_signature"))
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+    }
+
+    func testToolCallExtraContentRoundTripsThroughAccumulatorAndMessage() throws {
+        let deltaJSON = """
+        {"index":0,"id":"call_1","type":"function","extra_content":{"google":{"thought_signature":"sig_abc123"}},"function":{"name":"web_search","arguments":"{\\"query\\":\\"swift\\"}"}}
+        """
+        let delta = try JSONDecoder().decode(APIToolCallDelta.self, from: Data(deltaJSON.utf8))
+        var accumulator = ToolCallAccumulator()
+        accumulator.append(delta)
+        let calls = accumulator.build()
+        XCTAssertEqual(calls.count, 1)
+        let sig: String? = {
+            guard case .object(let extra)? = calls[0].extraContent,
+                  case .object(let google)? = extra["google"],
+                  case .string(let value)? = google["thought_signature"] else { return nil }
+            return value
+        }()
+        XCTAssertEqual(sig, "sig_abc123")
+
+        let message = APIMessage(role: "assistant", content: nil, toolCalls: calls)
+        let encoded = try JSONEncoder().encode(message)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        let toolCalls = try XCTUnwrap(json["tool_calls"] as? [[String: Any]])
+        let extra = try XCTUnwrap(toolCalls[0]["extra_content"] as? [String: Any])
+        let google = try XCTUnwrap(extra["google"] as? [String: Any])
+        XCTAssertEqual(google["thought_signature"] as? String, "sig_abc123")
+    }
 }

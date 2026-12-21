@@ -89,16 +89,25 @@ struct APIToolCall: Codable, Equatable, Sendable {
     let id: String
     let type: String
     let function: FunctionCall
+    /// Provider extension metadata echoed back verbatim on subsequent turns (e.g. Gemini's
+    /// `extra_content.google.thought_signature`, required to avoid HTTP 400 INVALID_ARGUMENT).
+    var extraContent: JSONValue? = nil
+
+    private enum CodingKeys: String, CodingKey {
+        case id, type, function
+        case extraContent = "extra_content"
+    }
 
     struct FunctionCall: Codable, Equatable, Sendable {
         let name: String
         let arguments: String
     }
 
-    init(id: String, type: String = "function", name: String, arguments: String) {
+    init(id: String, type: String = "function", name: String, arguments: String, extraContent: JSONValue? = nil) {
         self.id = id
         self.type = type
         self.function = FunctionCall(name: name, arguments: arguments)
+        self.extraContent = extraContent
     }
 }
 
@@ -108,9 +117,11 @@ struct APIToolCallDelta: Decodable, Equatable, Sendable {
     let type: String?
     let name: String?
     let arguments: String?
+    let extraContent: JSONValue?
 
     private enum CodingKeys: String, CodingKey {
         case index, id, type, function
+        case extraContent = "extra_content"
     }
 
     private struct FunctionDelta: Decodable {
@@ -118,12 +129,13 @@ struct APIToolCallDelta: Decodable, Equatable, Sendable {
         let arguments: String?
     }
 
-    init(index: Int, id: String? = nil, type: String? = nil, name: String? = nil, arguments: String? = nil) {
+    init(index: Int, id: String? = nil, type: String? = nil, name: String? = nil, arguments: String? = nil, extraContent: JSONValue? = nil) {
         self.index = index
         self.id = id
         self.type = type
         self.name = name
         self.arguments = arguments
+        self.extraContent = extraContent
     }
 
     init(from decoder: Decoder) throws {
@@ -134,6 +146,7 @@ struct APIToolCallDelta: Decodable, Equatable, Sendable {
         let function = try? container.decodeIfPresent(FunctionDelta.self, forKey: .function)
         name = function?.name
         arguments = function?.arguments
+        extraContent = try? container.decodeIfPresent(JSONValue.self, forKey: .extraContent)
     }
 }
 
@@ -292,6 +305,7 @@ struct ToolCallAccumulator: Sendable {
         var type: String = "function"
         var name: String = ""
         var arguments: String = ""
+        var extraContent: JSONValue? = nil
     }
 
     private var partials: [Int: Partial] = [:]
@@ -302,6 +316,7 @@ struct ToolCallAccumulator: Sendable {
         if let type = delta.type, !type.isEmpty { entry.type = type }
         if let name = delta.name, !name.isEmpty { entry.name += name }
         if let arguments = delta.arguments { entry.arguments += arguments }
+        if let extraContent = delta.extraContent { entry.extraContent = extraContent }
         partials[delta.index] = entry
     }
 
@@ -311,7 +326,7 @@ struct ToolCallAccumulator: Sendable {
         partials.keys.sorted().compactMap { index in
             guard let entry = partials[index], !entry.name.isEmpty else { return nil }
             let callID = entry.id.isEmpty ? "call_\(index)_\(UUID().uuidString.prefix(8))" : entry.id
-            return APIToolCall(id: callID, type: entry.type, name: entry.name, arguments: entry.arguments)
+            return APIToolCall(id: callID, type: entry.type, name: entry.name, arguments: entry.arguments, extraContent: entry.extraContent)
         }
     }
 }

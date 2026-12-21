@@ -543,6 +543,47 @@ final class PlacementTests: XCTestCase {
         XCTAssertFalse(controller.originalOutline.isVisible)
     }
 
+    func testGGUFModelSpecAndCompositeEngineEnforcesSingleActiveBackend() async throws {
+        let gguf = PlacementModelSpec.jevVision08BGGUFQ8
+        XCTAssertEqual(gguf.backend, .gguf)
+        XCTAssertEqual(gguf.repository, "nikolaus714/jev-vision-0.8b-GGUF")
+        XCTAssertEqual(gguf.revision, "a59ab2ee71cb31fb59b1087fc3c3c90c2e19b016")
+        XCTAssertEqual(gguf.totalBytes, 811_845_120 + 207_346_688)
+        XCTAssertTrue(PlacementModelSpec.all.contains(gguf))
+        XCTAssertTrue(PlacementSelection.modelCases.contains(.jevVision08BGGUFQ8))
+        XCTAssertEqual(PlacementSelection.jevVision08BGGUFQ8.modelSpec, gguf)
+        XCTAssertNotNil(gguf.licenseNotice)
+
+        let mlx = FakePlacementScorer()
+        let ggufFake = FakePlacementScorer()
+        let composite = CompositePlacementEngine(mlxEngine: mlx, ggufEngine: ggufFake)
+        let dummyDir = FileManager.default.temporaryDirectory
+
+        try await composite.loadModel(.jevVision08B, from: dummyDir)
+        let mlxLoaded1 = await composite.isModelLoaded(.jevVision08B)
+        let ggufLoaded1 = await composite.isModelLoaded(gguf)
+        XCTAssertTrue(mlxLoaded1)
+        XCTAssertFalse(ggufLoaded1)
+
+        // Switching to GGUF unloads MLX first.
+        try await composite.loadModel(gguf, from: dummyDir)
+        let mlxUnloads = await mlx.recordedUnloadCalls()
+        let mlxLoaded2 = await composite.isModelLoaded(.jevVision08B)
+        let ggufLoaded2 = await composite.isModelLoaded(gguf)
+        XCTAssertEqual(mlxUnloads, 1)
+        XCTAssertFalse(mlxLoaded2)
+        XCTAssertTrue(ggufLoaded2)
+
+        // Switching back unloads GGUF first.
+        try await composite.loadModel(.qwen35Stock08B, from: dummyDir)
+        let ggufUnloads = await ggufFake.recordedUnloadCalls()
+        XCTAssertEqual(ggufUnloads, 1)
+
+        await composite.unloadModel()
+        let activeAfterUnload = await composite.isModelLoaded(.qwen35Stock08B)
+        XCTAssertFalse(activeAfterUnload)
+    }
+
     @MainActor
     private func waitUntil(timeout: Duration = .seconds(3), _ condition: () -> Bool) async throws {
         let deadline = ContinuousClock.now.advanced(by: timeout)

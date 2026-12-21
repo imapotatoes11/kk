@@ -48,48 +48,61 @@ struct ScreenAnnotationCard: View {
 
     @ViewBuilder private func ready(_ entry: AIAnnotationStore.Entry) -> some View {
         let visible = store.visibleMessageID == entry.messageID
+        let staleHoverEnabled = store.showStaleMarksOnOriginalScreenshot && store.isStale(entry.messageID) && !entry.images.isEmpty
         if entry.marks.isEmpty {
             unreadable
         } else {
-            HStack(spacing: 8) {
-                Image(systemName: "scope").foregroundStyle(Color.accentColor)
-                Text(title(entry, visible: visible)).font(.system(size: 12, weight: .medium))
-                verificationBadge(entry.phase)
-                Spacer(minLength: 6)
-                Button(visible ? "Hide" : "Show on Screen") { visible ? store.hide() : store.show(entry.messageID) }
-                    .disabled(entry.displays.isEmpty)
-                    .help(visible ? "Remove the marks from your screen" : "Draw the marks over your screen again")
-                Button("Preview") { previewing = true }
-                    .disabled(entry.images.isEmpty)
-                    .help("See the marks on the screen capture that was sent")
-                    .popover(isPresented: $previewing, arrowEdge: .bottom) {
-                        ScreenAnnotationPreview(entry: entry, marks: store.displayMarks(entry), markStyle: store.markStyle)
-                    }
-            }
-            .controlSize(.small)
-            .buttonStyle(.borderless)
-            let labeled = store.displayMarks(entry).filter { $0.chipText != nil || $0.step != nil }
-            if !labeled.isEmpty {
-                ScrollView(.horizontal) {
-                    HStack(spacing: 6) {
-                        ForEach(labeled.sorted { ($0.step ?? 100) < ($1.step ?? 100) }) { mark in chip(mark, visible: visible) }
-                    }
-                }
-                .scrollIndicators(.never)
-            }
-            if visible && store.occluded {
+            VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
-                    Label("Some marks are behind kk.", systemImage: "rectangle.on.rectangle")
+                    Image(systemName: "scope").foregroundStyle(Color.accentColor)
+                    Text(title(entry, visible: visible)).font(.system(size: 12, weight: .medium))
+                    verificationBadge(entry.phase)
+                    Spacer(minLength: 6)
+                    Button(visible ? "Hide" : "Show on Screen") { visible ? store.hide() : store.show(entry.messageID) }
+                        .disabled(entry.displays.isEmpty)
+                        .help(visible ? "Remove the marks from your screen" : "Draw the marks over your screen again")
+                    Button("Preview") { previewing = true }
+                        .disabled(entry.images.isEmpty)
+                        .help("See the marks on the screen capture that was sent")
+                        .popover(isPresented: $previewing, arrowEdge: .bottom) {
+                            ScreenAnnotationPreview(entry: entry, marks: store.displayMarks(entry), markStyle: store.markStyle)
+                        }
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderless)
+                let labeled = store.displayMarks(entry).filter { $0.chipText != nil || $0.step != nil }
+                if !labeled.isEmpty {
+                    ScrollView(.horizontal) {
+                        HStack(spacing: 6) {
+                            ForEach(labeled.sorted { ($0.step ?? 100) < ($1.step ?? 100) }) { mark in
+                                chip(mark, messageID: entry.messageID, visible: visible, staleHoverEnabled: staleHoverEnabled)
+                            }
+                        }
+                    }
+                    .scrollIndicators(.never)
+                }
+                if visible && store.occluded {
+                    HStack(spacing: 8) {
+                        Label("Some marks are behind kk.", systemImage: "rectangle.on.rectangle")
+                            .font(.system(size: 11)).foregroundStyle(.secondary)
+                        Button("Peek") { store.peek() }
+                            .buttonStyle(.link).font(.system(size: 11))
+                            .help("Fade kk for a moment. You can also hold Option.")
+                    }
+                }
+                if let notice = store.notice, visible || store.visibleMessageID == nil {
+                    Label(notice, systemImage: "exclamationmark.triangle")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
-                    Button("Peek") { store.peek() }
-                        .buttonStyle(.link).font(.system(size: 11))
-                        .help("Fade kk for a moment. You can also hold Option.")
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            if let notice = store.notice, visible || store.visibleMessageID == nil {
-                Label(notice, systemImage: "exclamationmark.triangle")
-                    .font(.system(size: 11)).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+            .contentShape(Rectangle())
+            .onHover { hovering in
+                guard staleHoverEnabled else { return }
+                store.setCardHover(entry.messageID, hovering: hovering)
+            }
+            .onChange(of: staleHoverEnabled) { _, enabled in
+                if !enabled { store.setCardHover(entry.messageID, hovering: false) }
             }
         }
     }
@@ -115,20 +128,21 @@ struct ScreenAnnotationCard: View {
         }
     }
 
-    private func chip(_ mark: AIAnnotation, visible: Bool) -> some View {
-        HStack(spacing: 5) {
+    private func chip(_ mark: AIAnnotation, messageID: UUID, visible: Bool, staleHoverEnabled: Bool) -> some View {
+        let interactive = visible || staleHoverEnabled
+        return HStack(spacing: 5) {
             chipIcon(mark)
             if let step = mark.step { Text("\(step)").font(.system(size: 11, weight: .bold)).monospacedDigit() }
             if let text = mark.chipText { Text(text).font(.system(size: 11)).lineLimit(1).truncationMode(.tail).frame(maxWidth: 180) }
         }
         .padding(.horizontal, 8)
         .frame(height: 22)
-        .background(Color.primary.opacity(store.isHighlighted(mark.id) && visible ? 0.14 : 0.06), in: Capsule())
+        .background(Color.primary.opacity(store.isHighlighted(mark.id) && interactive ? 0.14 : 0.06), in: Capsule())
         .onHover { hovering in
-            guard visible else { return }
-            store.highlight(hovering ? mark.id : nil)
+            guard interactive else { return }
+            store.highlight(hovering ? mark.id : nil, messageID: messageID)
         }
-        .help(visible ? "Highlight this mark on screen" : (mark.chipText ?? ""))
+        .help(visible ? "Highlight this mark on screen" : (staleHoverEnabled ? "Show this mark on the original screenshot" : (mark.chipText ?? "")))
     }
 
     @ViewBuilder private func chipIcon(_ mark: AIAnnotation) -> some View {

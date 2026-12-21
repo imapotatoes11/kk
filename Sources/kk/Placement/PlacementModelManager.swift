@@ -168,7 +168,7 @@ final class PlacementModelManager: ObservableObject {
     init(
         preferences: Preferences,
         storageBaseDirectory: URL = PlacementStorage.defaultBaseDirectory,
-        engine: any PlacementScoring = MLXPlacementEngine(),
+        engine: any PlacementScoring = CompositePlacementEngine(),
         downloader: any PlacementFileDownloading = URLSessionPlacementDownloader()
     ) {
         self.preferences = preferences

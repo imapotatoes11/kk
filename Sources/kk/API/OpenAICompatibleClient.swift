@@ -208,7 +208,8 @@ struct OpenAICompatibleClient: Sendable {
                                             id: call.id,
                                             type: call.type,
                                             name: call.name,
-                                            arguments: call.arguments
+                                            arguments: call.arguments,
+                                            extraContent: call.extraContent
                                         )
                                         continuation.yield(.toolCallDelta(normalized))
                                     }
@@ -296,7 +297,9 @@ struct OpenAICompatibleClient: Sendable {
 
     private static func isRetryableProviderError(_ error: Error) -> Bool {
         switch error as? KKError {
-        case .server, .rateLimited, .invalidResponse, .streamFailed:
+        case .server(let status, _):
+            return status == 408 || (500...599).contains(status)
+        case .rateLimited, .invalidResponse, .streamFailed:
             return true
         default:
             return false
@@ -330,6 +333,12 @@ struct OpenAICompatibleClient: Sendable {
     private static func extractErrorMessage(from body: Data) -> String? {
         if let decoded = try? JSONDecoder().decode(APIErrorResponse.self, from: body),
            let message = decoded.error?.message?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !message.isEmpty {
+            return message
+        }
+        // Google Gemini OpenAI-compatible endpoints sometimes wrap errors in a single-element array.
+        if let decodedArray = try? JSONDecoder().decode([APIErrorResponse].self, from: body),
+           let message = decodedArray.first?.error?.message?.trimmingCharacters(in: .whitespacesAndNewlines),
            !message.isEmpty {
             return message
         }

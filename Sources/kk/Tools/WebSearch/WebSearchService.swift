@@ -281,7 +281,19 @@ actor WebSearchService {
         request.setValue("same-origin", forHTTPHeaderField: "Sec-Fetch-Site")
         request.httpBody = Data("q=\(formURLEncode(query))&kl=us-en&b=".utf8)
 
-        let (data, http) = try await fetchData(request)
+        var (data, http) = try await fetchData(request)
+        if http.statusCode == 400 || http.statusCode == 405 {
+            var components = URLComponents(url: url, resolvingAgainstBaseURL: false)!
+            components.queryItems = [
+                URLQueryItem(name: "q", value: query),
+                URLQueryItem(name: "kl", value: "us-en")
+            ]
+            if let getURL = components.url {
+                var getRequest = browserRequest(url: getURL, timeout: Self.searchTimeout)
+                getRequest.httpMethod = "GET"
+                (data, http) = try await fetchData(getRequest)
+            }
+        }
         let html = decodeText(data, response: http)
         if http.statusCode == 202 || http.statusCode == 429 || http.statusCode == 403 || WebHTMLParser.looksLikeChallengePage(html) {
             throw ThrottledError()

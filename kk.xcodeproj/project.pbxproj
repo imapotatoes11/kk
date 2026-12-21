@@ -10,6 +10,7 @@
 		A10000000000000000000001 /* KeyboardShortcuts in Frameworks */ = {isa = PBXBuildFile; productRef = A10000000000000000000011 /* KeyboardShortcuts */; };
 		A10000000000000000000002 /* MarkdownView in Frameworks */ = {isa = PBXBuildFile; productRef = A10000000000000000000012 /* MarkdownView */; };
 		A10000000000000000000003 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = A10000000000000000000013 /* Sparkle */; };
+		A10000000000000000000004 /* LlamaBinary in Frameworks */ = {isa = PBXBuildFile; productRef = A10000000000000000000017 /* LlamaBinary */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -51,6 +52,7 @@
 				A10000000000000000000001 /* KeyboardShortcuts in Frameworks */,
 				A10000000000000000000002 /* MarkdownView in Frameworks */,
 				A10000000000000000000003 /* Sparkle in Frameworks */,
+				A10000000000000000000004 /* LlamaBinary in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -99,6 +101,7 @@
 				A10000000000000000000014 /* MLXVLM */,
 				A10000000000000000000015 /* MLXLMCommon */,
 				A10000000000000000000016 /* Tokenizers */,
+				A10000000000000000000017 /* LlamaBinary */,
 			);
 			productName = kk;
 			productReference = A10000000000000000000020 /* kk.app */;
@@ -132,6 +135,7 @@
 				A10000000000000000000082 /* Sparkle */,
 				A10000000000000000000083 /* mlx-swift-lm */,
 				A10000000000000000000084 /* swift-transformers */,
+				A10000000000000000000085 /* LlamaBinary */,
 			);
 			productRefGroup = A10000000000000000000054 /* Products */;
 			projectDirPath = "";
@@ -298,6 +302,13 @@
 		};
 /* End XCRemoteSwiftPackageReference section */
 
+/* Begin XCLocalSwiftPackageReference section */
+		A10000000000000000000085 /* LlamaBinary */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Packages/LlamaBinary;
+		};
+/* End XCLocalSwiftPackageReference section */
+
 /* Begin XCSwiftPackageProductDependency section */
 		A10000000000000000000011 /* KeyboardShortcuts */ = {
 			isa = XCSwiftPackageProductDependency;
@@ -328,6 +339,11 @@
 			isa = XCSwiftPackageProductDependency;
 			package = A10000000000000000000084 /* swift-transformers */;
 			productName = Tokenizers;
+		};
+		A10000000000000000000017 /* LlamaBinary */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A10000000000000000000085 /* LlamaBinary */;
+			productName = LlamaBinary;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

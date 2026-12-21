@@ -15,7 +15,8 @@ let package = Package(
         .package(url: "https://github.com/LiYanan2004/MarkdownView.git", from: "3.0.0"),
         .package(url: "https://github.com/sparkle-project/Sparkle.git", from: "2.10.1"),
         .package(url: "https://github.com/ml-explore/mlx-swift-lm", exact: "3.33.0", traits: []),
-        .package(url: "https://github.com/huggingface/swift-transformers", exact: "1.4.0")
+        .package(url: "https://github.com/huggingface/swift-transformers", exact: "1.4.0"),
+        .package(path: "Packages/LlamaBinary")
     ],
     targets: [
         .executableTarget(
@@ -26,7 +27,8 @@ let package = Package(
                 .product(name: "Sparkle", package: "Sparkle"),
                 .product(name: "MLXVLM", package: "mlx-swift-lm"),
                 .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
-                .product(name: "Tokenizers", package: "swift-transformers")
+                .product(name: "Tokenizers", package: "swift-transformers"),
+                .product(name: "LlamaBinary", package: "LlamaBinary")
             ],
             path: "Sources/kk",
             exclude: ["Resources/Info.plist", "Resources/AppIcon.icon"],

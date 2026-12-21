@@ -1,9 +1,15 @@
 import Foundation
 
+enum PlacementBackend: String, Sendable {
+    case mlx
+    case gguf
+}
+
 /// User-selected placement strategy. Persisted by raw value; unknown values fall back to `.original`.
 enum PlacementSelection: String, CaseIterable, Identifiable, Sendable {
     case original
     case jevVision08B = "jev-vision-0.8b"
+    case jevVision08BGGUFQ8 = "jev-vision-0.8b-gguf-q8"
     case qwen35Stock08B = "qwen3.5-0.8b-4bit"
 
     var id: String { rawValue }
@@ -12,6 +18,7 @@ enum PlacementSelection: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .original: "Original"
         case .jevVision08B: "Jev-Vision-0.8B"
+        case .jevVision08BGGUFQ8: "Jev-Vision-0.8B (Q8_0 GGUF)"
         case .qwen35Stock08B: "Qwen3.5-0.8B-4bit"
         }
     }
@@ -20,11 +27,12 @@ enum PlacementSelection: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .original: nil
         case .jevVision08B: .jevVision08B
+        case .jevVision08BGGUFQ8: .jevVision08BGGUFQ8
         case .qwen35Stock08B: .qwen35Stock08B
         }
     }
 
-    static var modelCases: [PlacementSelection] { [.jevVision08B, .qwen35Stock08B] }
+    static var modelCases: [PlacementSelection] { [.jevVision08B, .jevVision08BGGUFQ8, .qwen35Stock08B] }
 }
 
 struct PlacementModelFile: Equatable, Sendable {
@@ -38,6 +46,7 @@ struct PlacementModelSpec: Identifiable, Equatable, Sendable {
     let displayName: String
     let repository: String
     let revision: String
+    let backend: PlacementBackend
     let formatSummary: String
     let licenseSummary: String
     let licenseNotice: String?
@@ -46,6 +55,38 @@ struct PlacementModelSpec: Identifiable, Equatable, Sendable {
     let minPixels: Int
     let maxPixels: Int
     let deadlineMilliseconds: Int
+
+    init(
+        selection: PlacementSelection,
+        id: String,
+        displayName: String,
+        repository: String,
+        revision: String,
+        backend: PlacementBackend = .mlx,
+        formatSummary: String,
+        licenseSummary: String,
+        licenseNotice: String?,
+        files: [PlacementModelFile],
+        synthesizePreprocessorConfig: Bool,
+        minPixels: Int,
+        maxPixels: Int,
+        deadlineMilliseconds: Int
+    ) {
+        self.selection = selection
+        self.id = id
+        self.displayName = displayName
+        self.repository = repository
+        self.revision = revision
+        self.backend = backend
+        self.formatSummary = formatSummary
+        self.licenseSummary = licenseSummary
+        self.licenseNotice = licenseNotice
+        self.files = files
+        self.synthesizePreprocessorConfig = synthesizePreprocessorConfig
+        self.minPixels = minPixels
+        self.maxPixels = maxPixels
+        self.deadlineMilliseconds = deadlineMilliseconds
+    }
 
     var totalBytes: Int64 {
         files.reduce(0) { $0 + $1.expectedBytes }
@@ -91,6 +132,26 @@ struct PlacementModelSpec: Identifiable, Equatable, Sendable {
         deadlineMilliseconds: 450
     )
 
+    static let jevVision08BGGUFQ8 = PlacementModelSpec(
+        selection: .jevVision08BGGUFQ8,
+        id: "jev-vision-0.8b-gguf-q8",
+        displayName: "Jev-Vision-0.8B (Q8_0 GGUF)",
+        repository: "nikolaus714/jev-vision-0.8b-GGUF",
+        revision: "a59ab2ee71cb31fb59b1087fc3c3c90c2e19b016",
+        backend: .gguf,
+        formatSummary: "Q8_0 GGUF + BF16 mmproj (llama.cpp Metal)",
+        licenseSummary: "mixed-source-research (prototype only)",
+        licenseNotice: "Research-use weights with mixed upstream terms. Prototype only; do not redistribute or ship without license review.",
+        files: [
+            .init(filename: "jev-vision-0.8b-Q8_0.gguf", expectedBytes: 811_845_120),
+            .init(filename: "mmproj-jev-vision-0.8b-bf16.gguf", expectedBytes: 207_346_688),
+        ],
+        synthesizePreprocessorConfig: false,
+        minPixels: 65_536,
+        maxPixels: 524_288,
+        deadlineMilliseconds: 450
+    )
+
     static let qwen35Stock08B = PlacementModelSpec(
         selection: .qwen35Stock08B,
         id: "qwen3.5-0.8b-4bit",
@@ -117,7 +178,7 @@ struct PlacementModelSpec: Identifiable, Equatable, Sendable {
         deadlineMilliseconds: 450
     )
 
-    static let all: [PlacementModelSpec] = [.jevVision08B, .qwen35Stock08B]
+    static let all: [PlacementModelSpec] = [.jevVision08B, .jevVision08BGGUFQ8, .qwen35Stock08B]
 }
 
 enum PlacementStorage {

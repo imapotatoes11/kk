@@ -51,7 +51,20 @@ final class AIAnnotationStore: ObservableObject {
     @Published private(set) var hoveredLink: LinkHover?
     /// Color, text size, and line weight from Settings.
     @Published var markStyle = ScreenMarkStyle()
+    /// When true, hovering stale underlines or a stale mark card overlays the original screenshot with marks.
+    @Published var showStaleMarksOnOriginalScreenshot = false {
+        didSet {
+            guard oldValue != showStaleMarksOnOriginalScreenshot else { return }
+            syncHighlights()
+            onStalePreviewChange?()
+        }
+    }
+    /// Answers whose marks are known to be stale (screen changed or display arrangement changed).
+    @Published private(set) var staleMessageIDs: Set<UUID> = []
+    /// The answer whose mark card section is currently hovered.
+    @Published private(set) var hoveredCardMessageID: UUID?
     private var chipHighlightID: String?
+    private var chipHighlightMessageID: UUID?
     private var coloredCache: [UUID: (key: String, marks: [AIAnnotation])] = [:]
 
     var highlightedID: String? {
@@ -67,6 +80,52 @@ final class AIAnnotationStore: ObservableObject {
     var onPeek: (() -> Void)?
     var onHighlight: ((Set<String>) -> Void)?
     var onLinkHover: ((LinkHover?) -> Void)?
+    var onStalePreviewChange: (() -> Void)?
+
+    func isStale(_ messageID: UUID) -> Bool {
+        staleMessageIDs.contains(messageID)
+    }
+
+    func markStale(_ messageID: UUID) {
+        guard entries[messageID] != nil else { return }
+        if staleMessageIDs.insert(messageID).inserted {
+            syncHighlights()
+            onStalePreviewChange?()
+        }
+    }
+
+    func clearStale(_ messageID: UUID) {
+        let removed = staleMessageIDs.remove(messageID) != nil
+        if hoveredCardMessageID == messageID {
+            hoveredCardMessageID = nil
+        }
+        if removed {
+            syncHighlights()
+            onStalePreviewChange?()
+        }
+    }
+
+    func setCardHover(_ messageID: UUID, hovering: Bool) {
+        let next: UUID? = hovering ? messageID : (hoveredCardMessageID == messageID ? nil : hoveredCardMessageID)
+        guard hoveredCardMessageID != next else { return }
+        hoveredCardMessageID = next
+        onStalePreviewChange?()
+    }
+
+    /// Resolves which stale message (if any) should currently be overlaid on its original screenshot.
+    var activeStalePreview: (messageID: UUID, highlighted: Set<String>)? {
+        guard showStaleMarksOnOriginalScreenshot else { return nil }
+        if let hover = hoveredLink, staleMessageIDs.contains(hover.messageID), entries[hover.messageID] != nil {
+            return (hover.messageID, Set(hover.markIDs))
+        }
+        if let messageID = chipHighlightMessageID, let chipHighlightID, staleMessageIDs.contains(messageID), entries[messageID] != nil {
+            return (messageID, [chipHighlightID])
+        }
+        if let messageID = hoveredCardMessageID, staleMessageIDs.contains(messageID), entries[messageID] != nil {
+            return (messageID, [])
+        }
+        return nil
+    }
 
     static let empty = AIAnnotationStore()
 
@@ -130,7 +189,14 @@ final class AIAnnotationStore: ObservableObject {
 
     func remove(_ messageID: UUID) {
         if visibleMessageID == messageID { hide() }
+        staleMessageIDs.remove(messageID)
+        if hoveredCardMessageID == messageID { hoveredCardMessageID = nil }
+        if chipHighlightMessageID == messageID {
+            chipHighlightMessageID = nil
+            chipHighlightID = nil
+        }
         entries[messageID] = nil
+        onStalePreviewChange?()
     }
 
     func show(_ messageID: UUID) {
@@ -145,10 +211,13 @@ final class AIAnnotationStore: ObservableObject {
 
     func peek() { onPeek?() }
 
-    func highlight(_ id: String?) {
-        guard chipHighlightID != id else { return }
+    func highlight(_ id: String?, messageID: UUID? = nil) {
+        let nextMessageID = id == nil ? nil : (messageID ?? visibleMessageID)
+        guard chipHighlightID != id || chipHighlightMessageID != nextMessageID else { return }
         chipHighlightID = id
+        chipHighlightMessageID = nextMessageID
         syncHighlights()
+        onStalePreviewChange?()
     }
 
     func setLinkHover(_ hover: LinkHover?) {
@@ -156,6 +225,7 @@ final class AIAnnotationStore: ObservableObject {
         hoveredLink = hover
         syncHighlights()
         onLinkHover?(hover)
+        onStalePreviewChange?()
     }
 
     func clearLinkHover(linkKey: String? = nil) {
@@ -166,8 +236,10 @@ final class AIAnnotationStore: ObservableObject {
 
     private func syncHighlights() {
         var next: Set<String> = []
-        if let chipHighlightID { next.insert(chipHighlightID) }
-        if let hover = hoveredLink, hover.messageID == visibleMessageID {
+        if let chipHighlightID, chipHighlightMessageID == nil || chipHighlightMessageID == visibleMessageID || (showStaleMarksOnOriginalScreenshot && chipHighlightMessageID.map(isStale) == true) {
+            next.insert(chipHighlightID)
+        }
+        if let hover = hoveredLink, hover.messageID == visibleMessageID || (showStaleMarksOnOriginalScreenshot && isStale(hover.messageID)) {
             next.formUnion(hover.markIDs)
         }
         if highlightedIDs != next {
@@ -186,6 +258,7 @@ final class AIAnnotationStore: ObservableObject {
         if visibleMessageID != nil { visibleMessageID = nil }
         if occluded { occluded = false }
         chipHighlightID = nil
+        chipHighlightMessageID = nil
         if hoveredLink != nil {
             hoveredLink = nil
             onLinkHover?(nil)
@@ -194,12 +267,17 @@ final class AIAnnotationStore: ObservableObject {
             highlightedIDs = []
             onHighlight?([])
         }
+        onStalePreviewChange?()
     }
 
     func reset() {
         hide()
         notice = nil
         coloredCache = [:]
+        staleMessageIDs = []
+        hoveredCardMessageID = nil
+        chipHighlightMessageID = nil
+        onStalePreviewChange?()
         if !entries.isEmpty { entries = [:] }
     }
 }
