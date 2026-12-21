@@ -72,11 +72,16 @@ enum PlacementDecisionResolver {
     /// Default conservative raw-logit margin required to leave the original placement.
     /// Raw normalized probabilities are NOT treated as calibrated confidence.
     static let defaultCloseCallMargin: Float = 0.5
+    /// Minimum total probability mass on declared option letters (A..F) required to trust a move.
+    /// Kept conservative so both specialized decision models (~0.999+) and 4-bit control models (~0.30) work,
+    /// while completely confused or non-answer outputs fall back to Original.
+    static let defaultMinimumAnswerMass: Float = 0.15
 
     static func resolve(
         bundle: PlacementPromptBundle,
         output: PlacementScoreOutput,
-        closeCallMargin: Float = defaultCloseCallMargin
+        closeCallMargin: Float = defaultCloseCallMargin,
+        minimumAnswerMass: Float = defaultMinimumAnswerMass
     ) -> PlacementDecisionResult {
         let optionsByLabel = Dictionary(uniqueKeysWithValues: bundle.options.map { ($0.label, $0) })
         let originalOption = bundle.options.first { $0.candidate.isOriginal }
@@ -152,6 +157,17 @@ enum PlacementDecisionResolver {
                 latencyMs: output.latencyMs,
                 relativeProbabilities: probs
             )
+        }
+
+        // Gate on answer mass and top token so uncertain or non-answer outputs fall back to Original.
+        if !output.answerMass.isFinite || output.answerMass < minimumAnswerMass {
+            return fallback("low_answer_mass", probs: probs, margin: margin)
+        }
+        if let rawTop = output.topTokenText?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawTop.isEmpty,
+           optionsByLabel[rawTop] == nil,
+           output.answerMass < 0.5 {
+            return fallback("non_answer_top_token", probs: probs, margin: margin)
         }
 
         // Default to original on close calls rather than churning window position.

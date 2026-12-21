@@ -285,6 +285,32 @@ final class PlacementTests: XCTestCase {
         XCTAssertFalse(winRes.usedFallback)
         XCTAssertEqual(winRes.winnerLabel, altLabel)
         XCTAssertEqual(winRes.selectedRect, bundle.options[1].candidate.rect)
+
+        // Low answer mass -> fallback to original
+        let lowMass = PlacementDecisionResolver.resolve(
+            bundle: bundle,
+            output: .init(labels: bundle.labels, logitsByLabel: closeLogits, answerMass: 0.05, latencyMs: 50, tokenCount: 300, topTokenText: altLabel)
+        )
+        XCTAssertTrue(lowMass.usedFallback)
+        XCTAssertEqual(lowMass.fallbackReason, "low_answer_mass")
+        XCTAssertEqual(lowMass.selectedRect, original)
+
+        // Non-answer top token with weak answer mass -> fallback to original
+        let badTop = PlacementDecisionResolver.resolve(
+            bundle: bundle,
+            output: .init(labels: bundle.labels, logitsByLabel: closeLogits, answerMass: 0.30, latencyMs: 50, tokenCount: 300, topTokenText: "The")
+        )
+        XCTAssertTrue(badTop.usedFallback)
+        XCTAssertEqual(badTop.fallbackReason, "non_answer_top_token")
+        XCTAssertEqual(badTop.selectedRect, original)
+
+        // Control model with moderate mass (~0.30) and matching letter top token still succeeds
+        let controlWin = PlacementDecisionResolver.resolve(
+            bundle: bundle,
+            output: .init(labels: bundle.labels, logitsByLabel: closeLogits, answerMass: 0.30, latencyMs: 50, tokenCount: 300, topTokenText: altLabel)
+        )
+        XCTAssertFalse(controlWin.usedFallback)
+        XCTAssertEqual(controlWin.winnerLabel, altLabel)
     }
 
     // MARK: - Model Manager
@@ -333,6 +359,18 @@ final class PlacementTests: XCTestCase {
         manager.cancelDownload(tinyFilesSpec)
         try await Task.sleep(for: .milliseconds(80))
         XCTAssertEqual(manager.state(for: tinyFilesSpec), .notDownloaded)
+
+        // Immediate retry without waiting for the cancelled attempt must not be clobbered.
+        downloader.delayMs = 120
+        manager.download(tinyFilesSpec)
+        downloader.delayMs = 0
+        manager.retryDownload(tinyFilesSpec)
+        try await waitUntil { manager.state(for: tinyFilesSpec) == .ready }
+        try await Task.sleep(for: .milliseconds(180))
+        XCTAssertEqual(manager.state(for: tinyFilesSpec), .ready)
+        XCTAssertTrue(PlacementStorage.isModelReady(tinyFilesSpec, baseDirectory: baseDir))
+        try? FileManager.default.removeItem(at: tinyFilesSpec.directoryURL(baseDirectory: baseDir))
+        manager.refreshStates()
 
         // Retry after a simulated failure succeeds.
         downloader.delayMs = 0
@@ -585,11 +623,115 @@ final class PlacementTests: XCTestCase {
     }
 
     @MainActor
-    private func waitUntil(timeout: Duration = .seconds(3), _ condition: () -> Bool) async throws {
+    func testCompositeIsModelLoadedDoesNotBlockBehindSameBackendLoadAndDeleteADoesNotCancelB() async throws {
+        actor SlowBackend: PlacementScoring {
+            var loadedID: String?
+            var loadError: Error?
+            var gate: CheckedContinuation<Void, Never>?
+            var loadStarted = false
+
+            func setLoadError(_ error: Error?) { loadError = error }
+            func isModelLoaded(_ spec: PlacementModelSpec) async -> Bool { loadedID == spec.id }
+            func loadModel(_ spec: PlacementModelSpec, from directory: URL) async throws {
+                if let loadError { throw loadError }
+                if spec.id == PlacementModelSpec.qwen35Stock08B.id {
+                    loadStarted = true
+                    await withCheckedContinuation { gate = $0 }
+                }
+                loadedID = spec.id
+            }
+            func releaseGate() { gate?.resume(); gate = nil }
+            func didStartLoad() -> Bool { loadStarted }
+            func unloadModel() async { loadedID = nil }
+            func score(bundle: PlacementPromptBundle, spec: PlacementModelSpec) async throws -> PlacementScoreOutput {
+                throw PlacementEngineError.modelNotLoaded
+            }
+        }
+
+        let slowMLX = SlowBackend()
+        let composite = CompositePlacementEngine(mlxEngine: slowMLX, ggufEngine: FakePlacementScorer())
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("kk-switch-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let baseDir = root.appendingPathComponent("PlacementModels", isDirectory: true)
+        let dirA = PlacementModelSpec.jevVision08B.directoryURL(baseDirectory: baseDir)
+        let dirB = PlacementModelSpec.qwen35Stock08B.directoryURL(baseDirectory: baseDir)
+        try FileManager.default.createDirectory(at: dirA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dirB, withIntermediateDirectories: true)
+        try PlacementStorage.writeManifest(for: .jevVision08B, in: dirA)
+        for file in PlacementModelSpec.jevVision08B.files {
+            // Make test manifest tiny via fake files skipped — test Composite directly first.
+            _ = file
+        }
+
+        // 1. Same-backend switch: isModelLoaded(B) returns false immediately while loadModel(B) is suspended.
+        try await composite.loadModel(.jevVision08B, from: dirA)
+        let loadBTask = Task {
+            try await composite.loadModel(.qwen35Stock08B, from: dirB)
+        }
+        try await waitUntil { await slowMLX.didStartLoad() }
+        let warmDuringSwitch = await composite.isModelLoaded(.qwen35Stock08B)
+        XCTAssertFalse(warmDuringSwitch, "Warm check must return false immediately during same-backend load")
+        await slowMLX.releaseGate()
+        try await loadBTask.value
+        let warmAfterSwitch = await composite.isModelLoaded(.qwen35Stock08B)
+        XCTAssertTrue(warmAfterSwitch)
+
+        // 2. Deleting A while B is loading leaves B selected and finishes loading B.
+        let deleteBackend = SlowBackend()
+        let deletePrefs = Preferences(defaults: UserDefaults(suiteName: UUID().uuidString)!)
+        let deleteManager = PlacementModelManager(preferences: deletePrefs, storageBaseDirectory: baseDir, engine: deleteBackend, downloader: FakeDownloader())
+        try FileManager.default.createDirectory(at: dirA, withIntermediateDirectories: true)
+        for file in PlacementModelSpec.jevVision08B.files {
+            let fileURL = dirA.appendingPathComponent(file.filename)
+            FileManager.default.createFile(atPath: fileURL.path, contents: nil)
+            let handle = try FileHandle(forWritingTo: fileURL)
+            try handle.truncate(atOffset: UInt64(file.expectedBytes))
+            try handle.close()
+        }
+        try PlacementStorage.writeManifest(for: .jevVision08B, in: dirA)
+        for file in PlacementModelSpec.qwen35Stock08B.files {
+            let fileURL = dirB.appendingPathComponent(file.filename)
+            FileManager.default.createFile(atPath: fileURL.path, contents: nil)
+            let handle = try FileHandle(forWritingTo: fileURL)
+            try handle.truncate(atOffset: UInt64(file.expectedBytes))
+            try handle.close()
+        }
+        try PlacementStorage.writeManifest(for: .qwen35Stock08B, in: dirB)
+
+        deleteManager.select(.jevVision08B)
+        try await waitUntil { deleteManager.loadedModelID == PlacementModelSpec.jevVision08B.id }
+
+        // Start loading B (gated inside SlowBackend).
+        deleteManager.select(.qwen35Stock08B)
+        try await waitUntil { await deleteBackend.didStartLoad() }
+
+        // Delete A while B is still loading -> must NOT cancel B.
+        await deleteManager.delete(.jevVision08B)
+        XCTAssertEqual(deletePrefs.placementSelection, .qwen35Stock08B)
+        XCTAssertEqual(deleteManager.isLoadingModelID, PlacementModelSpec.qwen35Stock08B.id)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dirA.path))
+
+        await deleteBackend.releaseGate()
+        try await waitUntil { deleteManager.loadedModelID == PlacementModelSpec.qwen35Stock08B.id }
+
+        // 3. Failed load restores Original and records lastLoadError.
+        let failMLX = SlowBackend()
+        await failMLX.setLoadError(NSError(domain: "TestLoad", code: 1, userInfo: [NSLocalizedDescriptionKey: "boom"]))
+        let failPrefs = Preferences(defaults: UserDefaults(suiteName: UUID().uuidString)!)
+        let failManager = PlacementModelManager(preferences: failPrefs, storageBaseDirectory: baseDir, engine: failMLX, downloader: FakeDownloader())
+        failManager.select(.qwen35Stock08B)
+        try await waitUntil { failManager.lastLoadError != nil }
+        XCTAssertEqual(failPrefs.placementSelection, .original, "Failed load should restore Original")
+        XCTAssertEqual(failManager.lastLoadError, "boom")
+    }
+
+    @MainActor
+    private func waitUntil(timeout: Duration = .seconds(3), _ condition: () async -> Bool) async throws {
         let deadline = ContinuousClock.now.advanced(by: timeout)
-        while !condition() && ContinuousClock.now < deadline {
+        while !(await condition()) && ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(25))
         }
-        XCTAssertTrue(condition(), "Timed out waiting for condition")
+        let met = await condition()
+        XCTAssertTrue(met, "Timed out waiting for condition")
     }
 }

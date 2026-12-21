@@ -93,6 +93,13 @@ private struct PlacementSettingsSection: View {
                 PlacementModelRow(spec: spec, preferences: preferences, manager: manager)
             }
 
+            if let loadError = manager.lastLoadError {
+                Label("Couldn't load placement model; reverted to Original. \(loadError)", systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             Toggle("Show original placement outline", isOn: $preferences.showOriginalPlacementOutline)
                 .disabled(preferences.placementSelection == .original)
                 .help("Draws a dotted, click-through outline where Original would have placed kk when a model chooses a different spot.")

@@ -98,8 +98,10 @@ final class AIAnnotationController {
         store.occluded = !clear
         store.markVisible(messageID)
         if missing || orphaned {
-            if missing { store.markStale(messageID) }
-            store.notice = "Some marks belong to a display that changed since the capture. Use Preview to see them."
+            store.markStale(messageID)
+            store.notice = store.showStaleMarksOnOriginalScreenshot
+                ? "Some marks belong to a display that changed since the capture. Hover the marks or underlined text to view them on the original screenshot."
+                : "Some marks belong to a display that changed since the capture. Use Preview to see them."
         }
         observe()
         checkStaleness(entry)

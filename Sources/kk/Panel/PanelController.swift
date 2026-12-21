@@ -326,17 +326,43 @@ final class PanelController: NSObject, NSWindowDelegate {
     ) async -> PlacementScoreOutput? {
         let remaining = ContinuousClock.now.duration(to: deadlineAt)
         guard remaining > .zero else { return nil }
-        return await withTaskGroup(of: PlacementScoreOutput?.self) { group in
-            group.addTask {
-                try? await scorer.score(bundle: bundle, spec: spec)
+
+        final class OnceResume<T: Sendable>: @unchecked Sendable {
+            private let lock = NSLock()
+            private var continuation: CheckedContinuation<T, Never>?
+
+            init(_ continuation: CheckedContinuation<T, Never>) {
+                self.continuation = continuation
             }
-            group.addTask {
+
+            func resume(returning value: T) {
+                let cont: CheckedContinuation<T, Never>? = lock.withLock {
+                    defer { continuation = nil }
+                    return continuation
+                }
+                cont?.resume(returning: value)
+            }
+        }
+
+        // Do not use withTaskGroup here because a task group waits for synchronous, non-cancellable
+        // model inference to exit even after cancelAll(). Racing unstructured tasks returns at the
+        // deadline immediately and drops any late result.
+        return await withCheckedContinuation { continuation in
+            let gate = OnceResume(continuation)
+            let scoreTask = Task {
+                let result = try? await scorer.score(bundle: bundle, spec: spec)
+                gate.resume(returning: result)
+            }
+            let timeoutTask = Task {
                 try? await Task.sleep(for: remaining)
-                return nil
+                scoreTask.cancel()
+                gate.resume(returning: nil)
             }
-            let first = await group.next() ?? nil
-            group.cancelAll()
-            return first
+            // Cancel the timer if scoring finishes first.
+            Task {
+                _ = await scoreTask.value
+                timeoutTask.cancel()
+            }
         }
     }
 

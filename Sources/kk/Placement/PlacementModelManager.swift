@@ -157,13 +157,16 @@ final class PlacementModelManager: ObservableObject {
     @Published private(set) var states: [String: PlacementModelState] = [:]
     @Published private(set) var loadedModelID: String?
     @Published private(set) var isLoadingModelID: String?
+    @Published private(set) var lastLoadError: String?
 
     let preferences: Preferences
     let storageBaseDirectory: URL
     let engine: any PlacementScoring
     private let downloader: any PlacementFileDownloading
     private var downloadTasks: [String: Task<Void, Never>] = [:]
+    private var downloadAttempts: [String: UUID] = [:]
     private var loadTask: Task<Void, Never>?
+    private var loadAttemptID: UUID?
 
     init(
         preferences: Preferences,
@@ -217,17 +220,22 @@ final class PlacementModelManager: ObservableObject {
             return
         }
 
+        let attemptID = UUID()
         let base = storageBaseDirectory
-        let staging = base.appendingPathComponent(".staging-\(spec.directoryName)", isDirectory: true)
+        let staging = base.appendingPathComponent(".staging-\(spec.directoryName)-\(attemptID.uuidString)", isDirectory: true)
         let finalDir = spec.directoryURL(baseDirectory: base)
         let total = spec.totalBytes
         let downloader = self.downloader
 
+        downloadAttempts[spec.id] = attemptID
         states[spec.id] = .downloading(progress: 0, bytesReceived: 0, totalBytes: total)
 
         downloadTasks[spec.id] = Task { [weak self] in
             defer {
-                if let self { self.downloadTasks[spec.id] = nil }
+                if let self, self.downloadAttempts[spec.id] == attemptID {
+                    self.downloadTasks[spec.id] = nil
+                    self.downloadAttempts[spec.id] = nil
+                }
             }
             let fm = FileManager.default
             do {
@@ -250,7 +258,7 @@ final class PlacementModelManager: ObservableObject {
                         let aggregate = min(total, baseOffset + written)
                         let fraction = total > 0 ? Double(aggregate) / Double(total) : 0
                         Task { @MainActor [weak self] in
-                            guard let self, self.downloadTasks[spec.id] != nil else { return }
+                            guard let self, self.downloadAttempts[spec.id] == attemptID else { return }
                             self.states[spec.id] = .downloading(
                                 progress: fraction,
                                 bytesReceived: aggregate,
@@ -262,13 +270,21 @@ final class PlacementModelManager: ObservableObject {
                 }
 
                 try Task.checkCancellation()
-                self?.states[spec.id] = .verifying
+                guard let self, self.downloadAttempts[spec.id] == attemptID else {
+                    try? fm.removeItem(at: staging)
+                    return
+                }
+                self.states[spec.id] = .verifying
 
                 if spec.synthesizePreprocessorConfig {
                     try PlacementStorage.ensurePreprocessorConfig(in: staging)
                 }
                 try PlacementStorage.writeManifest(for: spec, in: staging)
 
+                guard self.downloadAttempts[spec.id] == attemptID else {
+                    try? fm.removeItem(at: staging)
+                    return
+                }
                 if fm.fileExists(atPath: finalDir.path) {
                     try fm.removeItem(at: finalDir)
                 }
@@ -278,22 +294,25 @@ final class PlacementModelManager: ObservableObject {
                     throw NSError(domain: "PlacementModelManager", code: -4, userInfo: [NSLocalizedDescriptionKey: "Model files failed verification after download."])
                 }
 
-                self?.states[spec.id] = .ready
+                self.states[spec.id] = .ready
             } catch is CancellationError {
                 try? fm.removeItem(at: staging)
-                self?.states[spec.id] = .notDownloaded
+                if let self, self.downloadAttempts[spec.id] == attemptID {
+                    self.states[spec.id] = PlacementStorage.isModelReady(spec, baseDirectory: base) ? .ready : .notDownloaded
+                }
             } catch {
                 try? fm.removeItem(at: staging)
-                self?.states[spec.id] = .failed(error.localizedDescription)
+                if let self, self.downloadAttempts[spec.id] == attemptID {
+                    self.states[spec.id] = .failed(error.localizedDescription)
+                }
             }
         }
     }
 
     func cancelDownload(_ spec: PlacementModelSpec) {
+        downloadAttempts[spec.id] = nil
         downloadTasks[spec.id]?.cancel()
         downloadTasks[spec.id] = nil
-        let staging = storageBaseDirectory.appendingPathComponent(".staging-\(spec.directoryName)", isDirectory: true)
-        try? FileManager.default.removeItem(at: staging)
         if PlacementStorage.isModelReady(spec, baseDirectory: storageBaseDirectory) {
             states[spec.id] = .ready
         } else {
@@ -307,14 +326,19 @@ final class PlacementModelManager: ObservableObject {
     }
 
     func select(_ selection: PlacementSelection) {
+        lastLoadError = nil
         guard let spec = selection.modelSpec else {
+            let unloadToken = UUID()
+            loadAttemptID = unloadToken
             loadTask?.cancel()
             loadTask = nil
             preferences.placementSelection = .original
             isLoadingModelID = nil
             Task { [weak self] in
                 await self?.engine.unloadModel()
-                self?.loadedModelID = nil
+                guard let self, self.loadAttemptID == unloadToken else { return }
+                self.loadedModelID = nil
+                self.loadAttemptID = nil
             }
             return
         }
@@ -330,15 +354,27 @@ final class PlacementModelManager: ObservableObject {
         cancelDownload(spec)
 
         let wasSelected = preferences.placementSelection == spec.selection
+        let wasLoadingThisSpec = isLoadingModelID == spec.id
+        let wasLoadedThisSpec = loadedModelID == spec.id
+
         if wasSelected {
             preferences.placementSelection = .original
         }
-        if loadedModelID == spec.id || isLoadingModelID == spec.id || wasSelected {
+        // Only cancel an in-flight load if the deleted model is the one being loaded (or selected).
+        // If model A is loaded and model B is currently loading, deleting A must NOT cancel B.
+        if wasLoadingThisSpec || wasSelected {
+            loadAttemptID = nil
             loadTask?.cancel()
             loadTask = nil
             isLoadingModelID = nil
-            await engine.unloadModel()
+        }
+        if wasLoadedThisSpec {
             loadedModelID = nil
+            if isLoadingModelID == nil {
+                await engine.unloadModel()
+            }
+        } else if (wasLoadingThisSpec || wasSelected), isLoadingModelID == nil, loadedModelID == nil {
+            await engine.unloadModel()
         }
 
         let directory = spec.directoryURL(baseDirectory: storageBaseDirectory)
@@ -355,19 +391,33 @@ final class PlacementModelManager: ObservableObject {
     private func loadIntoMemory(_ spec: PlacementModelSpec) {
         if loadedModelID == spec.id { return }
         loadTask?.cancel()
+        let attemptID = UUID()
+        loadAttemptID = attemptID
         isLoadingModelID = spec.id
+        lastLoadError = nil
         let directory = spec.directoryURL(baseDirectory: storageBaseDirectory)
         loadTask = Task { [weak self] in
             guard let self else { return }
             do {
                 try await self.engine.loadModel(spec, from: directory)
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, self.loadAttemptID == attemptID else { return }
                 self.loadedModelID = spec.id
                 self.isLoadingModelID = nil
+                self.loadAttemptID = nil
+            } catch is CancellationError {
+                if self.loadAttemptID == attemptID {
+                    self.isLoadingModelID = nil
+                    self.loadAttemptID = nil
+                }
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, self.loadAttemptID == attemptID else { return }
                 self.loadedModelID = nil
                 self.isLoadingModelID = nil
+                self.loadAttemptID = nil
+                self.lastLoadError = error.localizedDescription
+                if self.preferences.placementSelection == spec.selection {
+                    self.preferences.placementSelection = .original
+                }
             }
         }
     }

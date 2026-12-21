@@ -83,6 +83,8 @@ actor MLXPlacementEngine: PlacementScoring {
 
     private var loaded: LoadedModel?
     private var loadingSpecID: String?
+    private var loadGeneration: UInt64 = 0
+    private var activeLoadTask: Task<Void, Never>?
 
     func isModelLoaded(_ spec: PlacementModelSpec) async -> Bool {
         loaded?.spec.id == spec.id
@@ -95,18 +97,44 @@ actor MLXPlacementEngine: PlacementScoring {
     func loadModel(_ spec: PlacementModelSpec, from directory: URL) async throws {
         if loaded?.spec.id == spec.id { return }
         if loadingSpecID == spec.id { return }
-        loadingSpecID = spec.id
-        defer { loadingSpecID = nil }
 
-        // Strictly enforce one model resident at a time.
+        loadGeneration &+= 1
+        let generation = loadGeneration
+        loadingSpecID = spec.id
+        let previousLoad = activeLoadTask
+
+        // Strictly enforce one model resident at a time and serialize loads across suspensions.
         loaded = nil
         Memory.clearCache()
+
+        let (doneStream, doneContinuation) = AsyncStream.makeStream(of: Void.self)
+        activeLoadTask = Task {
+            for await _ in doneStream { break }
+        }
+        defer {
+            doneContinuation.finish()
+            if loadGeneration == generation {
+                loadingSpecID = nil
+                activeLoadTask = nil
+            }
+        }
+
+        if let previousLoad {
+            await previousLoad.value
+        }
+        guard loadGeneration == generation, !Task.isCancelled else {
+            throw CancellationError()
+        }
 
         if spec.synthesizePreprocessorConfig {
             try PlacementStorage.ensurePreprocessorConfig(in: directory)
         }
 
         let context = try await VLMModelFactory.shared.load(from: directory, using: PlacementHFTokenizerLoader())
+        guard loadGeneration == generation, !Task.isCancelled else {
+            Memory.clearCache()
+            throw CancellationError()
+        }
         guard let processor = context.processor as? Qwen3VLProcessor else {
             throw PlacementEngineError.unsupportedProcessor
         }
@@ -139,7 +167,7 @@ actor MLXPlacementEngine: PlacementScoring {
         )
 
         // Warm up Metal kernels once during explicit load, never on popup open.
-        if let warmupImage = Self.makeWarmupImage() {
+        if loadGeneration == generation, !Task.isCancelled, let warmupImage = Self.makeWarmupImage() {
             let warmupPrompt =
                 "<|im_start|>system\n\(PlacementOverlayRenderer.systemPrompt)<|im_end|>\n"
                 + "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>"
@@ -155,19 +183,28 @@ actor MLXPlacementEngine: PlacementScoring {
             )
         }
 
+        guard loadGeneration == generation, !Task.isCancelled else {
+            Memory.clearCache()
+            throw CancellationError()
+        }
         loaded = entry
     }
 
     func unloadModel() async {
+        loadGeneration &+= 1
+        loadingSpecID = nil
         loaded = nil
         Memory.clearCache()
     }
 
     func score(bundle: PlacementPromptBundle, spec: PlacementModelSpec) async throws -> PlacementScoreOutput {
+        try Task.checkCancellation()
         guard let model = loaded, model.spec.id == spec.id else {
             throw PlacementEngineError.modelNotLoaded
         }
-        return try score(bundle: bundle, minPixels: spec.minPixels, maxPixels: spec.maxPixels)
+        let result = try score(bundle: bundle, minPixels: spec.minPixels, maxPixels: spec.maxPixels)
+        try Task.checkCancellation()
+        return result
     }
 
     /// Scores a prompt bundle using the currently loaded model with explicit pixel bounds.

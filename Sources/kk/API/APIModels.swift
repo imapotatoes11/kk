@@ -317,8 +317,14 @@ struct ToolCallAccumulator: Sendable {
         let slot: Int
         if let existingSlot = slotByIndex[delta.index] {
             let existing = entries[existingSlot]
+            let hasSameID = delta.id.map { !$0.isEmpty && !existing.id.isEmpty && $0 == existing.id } ?? false
             let hasDifferentID = delta.id.map { !$0.isEmpty && !existing.id.isEmpty && $0 != existing.id } ?? false
-            let startsAnotherCallAfterCompleteArgs = delta.name.map { !$0.isEmpty } == true
+            // Only treat a repeated name after complete JSON arguments as a new call when the delta
+            // is NOT explicitly tied to the same call ID and carries arguments for a new call (so a
+            // final metadata-only chunk attaching `extra_content` / `thought_signature` stays on the call).
+            let startsAnotherCallAfterCompleteArgs = !hasSameID
+                && delta.name.map { !$0.isEmpty } == true
+                && delta.arguments.map { !$0.isEmpty } == true
                 && !existing.name.isEmpty
                 && Self.isCompleteJSONObject(existing.arguments)
             if hasDifferentID || startsAnotherCallAfterCompleteArgs {

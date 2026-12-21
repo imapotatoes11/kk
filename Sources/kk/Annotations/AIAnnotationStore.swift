@@ -257,6 +257,7 @@ final class AIAnnotationStore: ObservableObject {
     func markHidden() {
         if visibleMessageID != nil { visibleMessageID = nil }
         if occluded { occluded = false }
+        hoveredCardMessageID = nil
         chipHighlightID = nil
         chipHighlightMessageID = nil
         if hoveredLink != nil {

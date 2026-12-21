@@ -165,15 +165,18 @@ actor GGUFPlacementEngine: PlacementScoring {
     }
 
     func score(bundle: PlacementPromptBundle, spec: PlacementModelSpec) async throws -> PlacementScoreOutput {
+        try Task.checkCancellation()
         guard let model = loaded, model.spec.id == spec.id else {
             throw PlacementEngineError.modelNotLoaded
         }
-        return try Self.performScore(
+        let result = try Self.performScore(
             model: model,
             image: bundle.image,
             prompt: bundle.prompt,
             labels: bundle.labels
         )
+        try Task.checkCancellation()
+        return result
     }
 
     private static func performScore(
@@ -374,6 +377,8 @@ actor CompositePlacementEngine: PlacementScoring {
     private let mlxEngine: any PlacementScoring
     private let ggufEngine: any PlacementScoring
     private var activeBackend: PlacementBackend?
+    private var activeModelID: String?
+    private var loadGeneration: UInt64 = 0
 
     init(
         mlxEngine: any PlacementScoring = MLXPlacementEngine(),
@@ -384,27 +389,43 @@ actor CompositePlacementEngine: PlacementScoring {
     }
 
     func isModelLoaded(_ spec: PlacementModelSpec) async -> Bool {
-        guard activeBackend == spec.backend else { return false }
-        return await engine(for: spec.backend).isModelLoaded(spec)
+        // Check cached state without awaiting the child engine so a same-backend switch
+        // never blocks warm checks behind an in-flight loadModel().
+        activeBackend == spec.backend && activeModelID == spec.id
     }
 
     func loadModel(_ spec: PlacementModelSpec, from directory: URL) async throws {
+        loadGeneration &+= 1
+        let generation = loadGeneration
+        activeModelID = nil
         if let current = activeBackend, current != spec.backend {
             await engine(for: current).unloadModel()
+            guard loadGeneration == generation, !Task.isCancelled else { throw CancellationError() }
             activeBackend = nil
         }
         try await engine(for: spec.backend).loadModel(spec, from: directory)
+        guard loadGeneration == generation, !Task.isCancelled else {
+            if loadGeneration == generation {
+                await engine(for: spec.backend).unloadModel()
+                activeBackend = nil
+                activeModelID = nil
+            }
+            throw CancellationError()
+        }
         activeBackend = spec.backend
+        activeModelID = spec.id
     }
 
     func unloadModel() async {
+        loadGeneration &+= 1
+        activeBackend = nil
+        activeModelID = nil
         await mlxEngine.unloadModel()
         await ggufEngine.unloadModel()
-        activeBackend = nil
     }
 
     func score(bundle: PlacementPromptBundle, spec: PlacementModelSpec) async throws -> PlacementScoreOutput {
-        guard activeBackend == spec.backend else {
+        guard activeBackend == spec.backend, activeModelID == spec.id else {
             throw PlacementEngineError.modelNotLoaded
         }
         return try await engine(for: spec.backend).score(bundle: bundle, spec: spec)

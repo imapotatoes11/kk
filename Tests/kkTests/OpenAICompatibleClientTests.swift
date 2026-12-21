@@ -262,5 +262,15 @@ final class OpenAICompatibleClientTests: XCTestCase {
         XCTAssertEqual(followUpCalls.count, 2)
         XCTAssertEqual(followUpCalls[0].function.arguments, #"{"query":"a"}"#)
         XCTAssertEqual(followUpCalls[1].function.arguments, #"{"query":"b"}"#)
+
+        // 6. Final metadata-only chunk repeating the same name/ID attaches extra_content without duplicating.
+        var metadataTail = ToolCallAccumulator()
+        metadataTail.append(APIToolCallDelta(index: 0, id: "call_m", name: "web_search", arguments: #"{"query":"swift"}"#))
+        metadataTail.append(APIToolCallDelta(index: 0, id: "call_m", name: "web_search", arguments: nil, extraContent: .object(["google": .object(["thought_signature": .string("sig_tail")])])))
+        let metadataCalls = metadataTail.build()
+        XCTAssertEqual(metadataCalls.count, 1)
+        XCTAssertEqual(metadataCalls[0].function.name, "web_search")
+        XCTAssertEqual(metadataCalls[0].function.arguments, #"{"query":"swift"}"#)
+        XCTAssertEqual(metadataCalls[0].extraContent, .object(["google": .object(["thought_signature": .string("sig_tail")])]))
     }
 }
