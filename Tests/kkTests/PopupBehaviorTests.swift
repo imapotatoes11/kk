@@ -98,12 +98,12 @@ final class PopupBehaviorTests: XCTestCase {
         let session = URLSession(configuration: config)
         defer { session.invalidateAndCancel() }
 
-        func makeSingleTurnApp() async throws -> (AppState, KKPanel) {
+        func makeSingleTurnApp(clipboard: ClipboardWriting = SystemClipboardWriter()) async throws -> (AppState, KKPanel) {
             let prefs = Preferences(defaults: UserDefaults(suiteName: UUID().uuidString)!)
             prefs.baseURL = "https://fixture.invalid/v1"
             prefs.onboardingComplete = true
             prefs.annotationsEnabled = false
-            let app = AppState(preferences: prefs, keychain: TestKeychain(), apiClient: OpenAICompatibleClient(session: session), captureService: ScreenCaptureService(permissionCheck: { false }))
+            let app = AppState(preferences: prefs, keychain: TestKeychain(), clipboard: clipboard, apiClient: OpenAICompatibleClient(session: session), captureService: ScreenCaptureService(permissionCheck: { false }))
             app.togglePanel()
             app.chat.prompt = "Explain this"
             app.chat.submit()
@@ -281,11 +281,72 @@ final class PopupBehaviorTests: XCTestCase {
             XCTAssertFalse(dismissed, "Escape in a widget should focus the prompt instead of closing kk")
             XCTAssertTrue(panel.firstResponder === editor)
         }
+
+        // 11. Focus on a view that swallows keyDown (e.g. SwiftUI/Markdown/scroll/diagram host) still dismisses popup
+        do {
+            let (app, panel) = try await makeSingleTurnApp()
+            defer { app.dismissPanel() }
+            let swallower = EscapeSwallowingTestView(frame: NSRect(x: 0, y: 0, width: 100, height: 40))
+            panel.contentView?.addSubview(swallower)
+            XCTAssertTrue(panel.makeFirstResponder(swallower))
+            XCTAssertTrue(panel.firstResponder === swallower)
+            panel.sendEvent(try escapeEvent(for: panel))
+            XCTAssertFalse(app.panelController.isVisible, "Escape must close popup even when the focused view swallows keyDown")
+        }
+
+        // 12. Multi-turn Escape from a non-prompt view that swallows keyDown still runs confirmDismissChat and copyChatOnDismiss
+        do {
+            let clipboard = EscapeFixtureClipboard()
+            let (app, panel) = try await makeSingleTurnApp(clipboard: clipboard)
+            defer { app.dismissPanel(); app.copyFeedback.hide() }
+            app.preferences.confirmDismissChat = true
+            app.preferences.copyChatOnDismiss = true
+            app.chat.prompt = "Follow up"
+            app.chat.submit()
+            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            while (app.chat.isStreaming || !app.chat.isMultiTurn) && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            var confirmations = 0
+            app.confirmChatDismissal = { confirmations += 1; return false }
+            let swallower = EscapeSwallowingTestView(frame: NSRect(x: 0, y: 0, width: 100, height: 40))
+            panel.contentView?.addSubview(swallower)
+            XCTAssertTrue(panel.makeFirstResponder(swallower))
+            panel.sendEvent(try escapeEvent(for: panel))
+            XCTAssertEqual(confirmations, 1)
+            XCTAssertNil(clipboard.text)
+            XCTAssertTrue(app.panelController.isVisible)
+
+            app.confirmChatDismissal = { confirmations += 1; return true }
+            panel.sendEvent(try escapeEvent(for: panel))
+            XCTAssertEqual(confirmations, 2)
+            XCTAssertTrue(clipboard.text?.contains("## You\n\nExplain this") == true, "Multi-turn Escape must copy transcript when copyChatOnDismiss is enabled")
+            XCTAssertFalse(app.panelController.isVisible)
+        }
+    }
+}
+
+@MainActor
+private final class EscapeFixtureClipboard: ClipboardWriting {
+    var text: String?
+    func write(_ text: String) -> Bool {
+        self.text = text
+        return true
     }
 }
 
 private final class FocusableTestView: NSView {
     override var acceptsFirstResponder: Bool { true }
+}
+
+private final class EscapeSwallowingTestView: NSView {
+    override var acceptsFirstResponder: Bool { true }
+    override func keyDown(with event: NSEvent) {
+        // Intentionally swallow Escape without forwarding to super.
+    }
+    override func cancelOperation(_ sender: Any?) {
+        // Intentionally ignore cancelOperation.
+    }
 }
 
 private final class EscapeFixtureProtocol: URLProtocol, @unchecked Sendable {
