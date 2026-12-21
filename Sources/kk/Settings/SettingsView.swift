@@ -2,7 +2,7 @@ import KeyboardShortcuts
 import SwiftUI
 
 enum SettingsSection: String, CaseIterable {
-    case general, inference, annotations, shortcuts, advanced, about
+    case general, inference, annotations, shortcuts, advanced, experimental, about
 
     var title: String {
         switch self {
@@ -11,6 +11,7 @@ enum SettingsSection: String, CaseIterable {
         case .annotations: "Annotations"
         case .shortcuts: "Shortcuts"
         case .advanced: "Advanced"
+        case .experimental: "Experimental"
         case .about: "About"
         }
     }
@@ -22,6 +23,7 @@ enum SettingsSection: String, CaseIterable {
         case .annotations: "pencil.tip.crop.circle"
         case .shortcuts: "keyboard"
         case .advanced: "gearshape.2"
+        case .experimental: "flask"
         case .about: "info.circle"
         }
     }
@@ -45,10 +47,11 @@ struct SettingsView: View {
         Group {
             switch selection.section {
             case .inference: inference
-            case .general: CustomizationView(preferences: preferences, placementManager: appState.placementModels)
+            case .general: CustomizationView(preferences: preferences)
             case .annotations: AnnotationsSettingsView(preferences: preferences)
             case .shortcuts: shortcuts
             case .advanced: AdvancedSettingsView(preferences: preferences)
+            case .experimental: ExperimentalSettingsView(preferences: preferences, placementManager: appState.placementModels)
             case .about: about
             }
         }
@@ -174,7 +177,7 @@ struct SettingsView: View {
                 .monospacedDigit()
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .trailing)
-                .help("The character limit is off in Advanced settings.")
+                .help("The character limit is off in Experimental settings.")
         }
     }
 
@@ -338,7 +341,7 @@ struct CustomInstructionsLimitWarning: View {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .foregroundStyle(.red)
                     .accessibilityHidden(true)
-                Text("Custom instructions are \(preferences.customInstructions.count.formatted()) characters, over the \(limit.formatted())-character limit. They're still sent in full, but can't grow until they're shortened. To keep them longer, turn on “Remove custom instructions character limit” in Advanced.")
+                Text("Custom instructions are \(preferences.customInstructions.count.formatted()) characters, over the \(limit.formatted())-character limit. They're still sent in full, but can't grow until they're shortened. To keep them longer, turn on “Remove custom instructions character limit” in Experimental.")
                     .font(.caption)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
