@@ -38,6 +38,14 @@ final class AIAnnotationStore: ObservableObject {
         let sourceRect: CGRect
     }
 
+    struct LinkTarget: Equatable {
+        let messageID: UUID?
+        let linkKey: String
+        let markIDs: [String]
+        /// Visible screen frame of the underlined link in AppKit screen coordinates (bottom-left origin).
+        let screenRect: CGRect
+    }
+
     @Published private(set) var entries: [UUID: Entry] = [:]
     /// The answer whose marks are on screen.
     @Published private(set) var visibleMessageID: UUID?
@@ -45,10 +53,12 @@ final class AIAnnotationStore: ObservableObject {
     @Published var occluded = false
     /// Why marks couldn't be shown, or a caution about them.
     @Published var notice: String?
-    /// The marks currently emphasized on screen (from chip hover or inline link hover).
+    /// The marks currently emphasized on screen (from chip hover, screen mark hover, or inline link hover).
     @Published private(set) var highlightedIDs: Set<String> = []
     /// The currently hovered inline annotation link, if any.
     @Published private(set) var hoveredLink: LinkHover?
+    /// The link key highlighted in response text as the destination of a reversed arrow.
+    @Published private(set) var reverseHighlightedLinkKey: String?
     /// Color, text size, and line weight from Settings.
     @Published var markStyle = ScreenMarkStyle()
     /// When true, hovering stale underlines or a stale mark card overlays the original screenshot with marks.
@@ -59,12 +69,25 @@ final class AIAnnotationStore: ObservableObject {
             onStalePreviewChange?()
         }
     }
+    /// When true, hovering a screen annotation (on screen or via its chip) draws a reversed arrow to its visible underlined text.
+    @Published var reverseArrowOnAnnotationHover = true {
+        didSet {
+            guard oldValue != reverseArrowOnAnnotationHover else { return }
+            if !reverseArrowOnAnnotationHover {
+                setReverseHighlightedLinkKey(nil)
+            }
+            onReverseHoverChange?()
+        }
+    }
     /// Answers whose marks are known to be stale (screen changed or display arrangement changed).
     @Published private(set) var staleMessageIDs: Set<UUID> = []
     /// The answer whose mark card section is currently hovered.
     @Published private(set) var hoveredCardMessageID: UUID?
     private var chipHighlightID: String?
     private var chipHighlightMessageID: UUID?
+    private var screenHoveredMarkID: String?
+    private var screenHoveredMessageID: UUID?
+    private var linkTargetProviders: [ObjectIdentifier: @MainActor () -> [LinkTarget]] = [:]
     private var coloredCache: [UUID: (key: String, marks: [AIAnnotation])] = [:]
 
     var highlightedID: String? {
@@ -80,6 +103,7 @@ final class AIAnnotationStore: ObservableObject {
     var onPeek: (() -> Void)?
     var onHighlight: ((Set<String>) -> Void)?
     var onLinkHover: ((LinkHover?) -> Void)?
+    var onReverseHoverChange: (() -> Void)?
     var onStalePreviewChange: (() -> Void)?
 
     func isStale(_ messageID: UUID) -> Bool {
@@ -211,12 +235,82 @@ final class AIAnnotationStore: ObservableObject {
 
     func peek() { onPeek?() }
 
+    func registerLinkTargetProvider(_ id: ObjectIdentifier, provider: @escaping @MainActor () -> [LinkTarget]) {
+        linkTargetProviders[id] = provider
+    }
+
+    func unregisterLinkTargetProvider(_ id: ObjectIdentifier) {
+        linkTargetProviders.removeValue(forKey: id)
+    }
+
+    func notifyLinkLayoutChanged() {
+        guard activeReverseHover != nil else { return }
+        onReverseHoverChange?()
+    }
+
+    func setReverseHighlightedLinkKey(_ linkKey: String?) {
+        if reverseHighlightedLinkKey != linkKey {
+            reverseHighlightedLinkKey = linkKey
+        }
+    }
+
+    /// Returns the currently hovered mark that should draw a reversed arrow to response text, if enabled.
+    var activeReverseHover: (messageID: UUID, markID: String)? {
+        guard reverseArrowOnAnnotationHover else { return nil }
+        if let messageID = screenHoveredMessageID, let markID = screenHoveredMarkID,
+           messageID == visibleMessageID, entries[messageID] != nil {
+            return (messageID, markID)
+        }
+        if let chipHighlightID,
+           let messageID = chipHighlightMessageID ?? visibleMessageID,
+           messageID == visibleMessageID, entries[messageID] != nil {
+            return (messageID, chipHighlightID)
+        }
+        return nil
+    }
+
+    /// Finds the best visible underlined link in the response text referencing `markID` for `messageID`.
+    /// Returns `nil` when no matching underline is currently visible on screen.
+    func linkTarget(for markID: String, in messageID: UUID) -> LinkTarget? {
+        var matches: [LinkTarget] = []
+        for provider in linkTargetProviders.values {
+            for target in provider() {
+                guard !target.screenRect.isEmpty else { continue }
+                guard target.messageID == nil || target.messageID == messageID else { continue }
+                if target.markIDs.contains(where: { $0 == markID || $0.caseInsensitiveCompare(markID) == .orderedSame }) {
+                    matches.append(target)
+                }
+            }
+        }
+        guard !matches.isEmpty else { return nil }
+        // Prefer exact single-mark links, then topmost visible link on screen.
+        return matches.min { lhs, rhs in
+            if lhs.markIDs.count != rhs.markIDs.count {
+                return lhs.markIDs.count < rhs.markIDs.count
+            }
+            if abs(lhs.screenRect.midY - rhs.screenRect.midY) > 1 {
+                return lhs.screenRect.midY > rhs.screenRect.midY
+            }
+            return lhs.screenRect.minX < rhs.screenRect.minX
+        }
+    }
+
+    func setScreenHoveredMark(_ id: String?, messageID: UUID?) {
+        let nextMessageID = id == nil ? nil : messageID
+        guard screenHoveredMarkID != id || screenHoveredMessageID != nextMessageID else { return }
+        screenHoveredMarkID = id
+        screenHoveredMessageID = nextMessageID
+        syncHighlights()
+        onReverseHoverChange?()
+    }
+
     func highlight(_ id: String?, messageID: UUID? = nil) {
         let nextMessageID = id == nil ? nil : (messageID ?? visibleMessageID)
         guard chipHighlightID != id || chipHighlightMessageID != nextMessageID else { return }
         chipHighlightID = id
         chipHighlightMessageID = nextMessageID
         syncHighlights()
+        onReverseHoverChange?()
         onStalePreviewChange?()
     }
 
@@ -239,6 +333,9 @@ final class AIAnnotationStore: ObservableObject {
         if let chipHighlightID, chipHighlightMessageID == nil || chipHighlightMessageID == visibleMessageID || (showStaleMarksOnOriginalScreenshot && chipHighlightMessageID.map(isStale) == true) {
             next.insert(chipHighlightID)
         }
+        if let screenHoveredMarkID, screenHoveredMessageID == visibleMessageID {
+            next.insert(screenHoveredMarkID)
+        }
         if let hover = hoveredLink, hover.messageID == visibleMessageID || (showStaleMarksOnOriginalScreenshot && isStale(hover.messageID)) {
             next.formUnion(hover.markIDs)
         }
@@ -260,6 +357,9 @@ final class AIAnnotationStore: ObservableObject {
         hoveredCardMessageID = nil
         chipHighlightID = nil
         chipHighlightMessageID = nil
+        screenHoveredMarkID = nil
+        screenHoveredMessageID = nil
+        setReverseHighlightedLinkKey(nil)
         if hoveredLink != nil {
             hoveredLink = nil
             onLinkHover?(nil)
@@ -268,6 +368,7 @@ final class AIAnnotationStore: ObservableObject {
             highlightedIDs = []
             onHighlight?([])
         }
+        onReverseHoverChange?()
         onStalePreviewChange?()
     }
 

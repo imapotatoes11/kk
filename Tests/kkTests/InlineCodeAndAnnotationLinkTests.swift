@@ -195,6 +195,138 @@ final class InlineCodeAndAnnotationLinkTests: XCTestCase {
     }
 
     @MainActor
+    func testConnectorMorphsOnScrollInsteadOfRestartingDrawAnimation() throws {
+        let arrowInitial = AIAnnotationConnectorArrow(
+            markID: "1",
+            start: CGPoint(x: 120, y: 300),
+            control1: CGPoint(x: 220, y: 320),
+            control2: CGPoint(x: 340, y: 280),
+            end: CGPoint(x: 420, y: 240),
+            color: AIAnnotationColoring.RGB(.red)
+        )
+        let arrowScrolled = AIAnnotationConnectorArrow(
+            markID: "1",
+            start: CGPoint(x: 120, y: 340),
+            control1: CGPoint(x: 220, y: 356),
+            control2: CGPoint(x: 340, y: 300),
+            end: CGPoint(x: 420, y: 240),
+            color: AIAnnotationColoring.RGB(.red)
+        )
+
+        let view = AIAnnotationConnectorOverlayView(frame: CGRect(x: 0, y: 0, width: 800, height: 600))
+        view.updateArrows([arrowInitial], origin: .zero, lineWidth: 2.75, mode: .drawIn)
+        let initialContainer = try XCTUnwrap(view.arrowLayers.first)
+        XCTAssertNotNil(initialContainer.sublayers?[1].animation(forKey: "drawStroke"))
+
+        // Clear drawStroke marker to verify morphing does not re-add it.
+        initialContainer.sublayers?[1].removeAnimation(forKey: "drawStroke")
+        view.updateArrows([arrowScrolled], origin: .zero, lineWidth: 2.75, mode: .morph)
+
+        XCTAssertTrue(view.arrowLayers.first === initialContainer, "Morph reuses existing arrow layers")
+        let shaft = try XCTUnwrap(initialContainer.sublayers?[1] as? CAShapeLayer)
+        let dot = try XCTUnwrap(initialContainer.sublayers?[2])
+        let head = try XCTUnwrap(initialContainer.sublayers?[3] as? CAShapeLayer)
+        XCTAssertNil(shaft.animation(forKey: "drawStroke"), "Morph must not restart drawStroke animation")
+        XCTAssertNotNil(shaft.animation(forKey: "morphPath"), "Morph animates shaft path smoothly")
+        XCTAssertNotNil(dot.animation(forKey: "morphPosition"), "Morph animates origin dot position")
+        XCTAssertNotNil(head.animation(forKey: "morphPosition"), "Morph animates arrowhead position")
+        XCTAssertNotNil(head.animation(forKey: "morphPath"), "Morph animates arrowhead orientation")
+    }
+
+    func testReversedArrowGeometryAndMarkHitTest() throws {
+        let display = CGRect(x: 0, y: 0, width: 1500, height: 900)
+        let textRect = CGRect(x: 160, y: 480, width: 150, height: 18)
+        let outerMark = AIAnnotation(id: "outer", display: 0, shape: .box(CGRect(x: 500, y: 200, width: 320, height: 320)), color: .blue)
+        let innerMark = AIAnnotation(id: "inner", display: 0, shape: .box(CGRect(x: 600, y: 300, width: 100, height: 100)), color: .red)
+
+        let reversed = try XCTUnwrap(AIAnnotationConnectorGeometry.reversedArrow(from: innerMark, to: textRect, displayFrame: display))
+        let innerScreen = AIAnnotationGeometry.screenRect(AIAnnotationGeometry.rect(CGRect(x: 600, y: 300, width: 100, height: 100), in: display.size), display: display)
+        XCTAssertLessThan(reversed.start.x, innerScreen.minX, "Reversed arrow starts just outside the mark border facing the text")
+        XCTAssertGreaterThan(reversed.end.x, textRect.maxX, "Reversed arrow points cleanly at the underlined text edge")
+        XCTAssertEqual(reversed.end.y, textRect.midY, accuracy: 0.5)
+
+        let innerCenter = CGPoint(x: innerScreen.midX, y: innerScreen.midY)
+        let hit = AIAnnotationConnectorGeometry.hitTest(screenPoint: innerCenter, in: [(outerMark, display), (innerMark, display)])
+        XCTAssertEqual(hit?.mark.id, "inner", "Hit test prefers the smaller/more specific overlapping mark")
+
+        let outsideHit = AIAnnotationConnectorGeometry.hitTest(screenPoint: CGPoint(x: 50, y: 50), in: [(outerMark, display), (innerMark, display)])
+        XCTAssertNil(outsideHit)
+    }
+
+    @MainActor
+    func testReverseArrowSettingDefaultsOnAndRequiresVisibleUnderline() async throws {
+        _ = NSApplication.shared
+        let prefs = Preferences(defaults: UserDefaults(suiteName: UUID().uuidString)!)
+        XCTAssertTrue(prefs.reverseArrowOnAnnotationHover, "Reverse arrow setting defaults to on")
+        prefs.reverseArrowOnAnnotationHover = false
+        prefs.resetAdvanced()
+        XCTAssertTrue(prefs.reverseArrowOnAnnotationHover, "Resetting advanced settings restores default on")
+
+        let screen = try XCTUnwrap(NSScreen.main)
+        let panelController = PanelController(preferences: prefs)
+        panelController.show(rootView: AnyView(Color.clear.frame(width: 420, height: 360)), on: screen)
+        defer { panelController.hide() }
+        let kkPanel = try XCTUnwrap(panelController.panel)
+        kkPanel.setFrameOrigin(NSPoint(x: screen.visibleFrame.minX + 30, y: screen.visibleFrame.minY + 120))
+
+        let store = AIAnnotationStore()
+        let controller = AIAnnotationController(store: store, panelController: panelController)
+        defer { controller.hide() }
+
+        let msgID = UUID()
+        let m1 = AIAnnotation(id: "1", display: 0, shape: .box(CGRect(x: 680, y: 450, width: 140, height: 90)), color: .red, label: "linked mark")
+        let m2 = AIAnnotation(id: "2", display: 0, shape: .box(CGRect(x: 560, y: 760, width: 120, height: 90)), color: .blue, label: "unlinked mark")
+        store.register(.init(messageID: msgID, marks: [m1, m2], displays: [CapturedDisplay(screen: screen)], images: [], phase: .ready(.verified), codes: []))
+        controller.show(msgID)
+
+        let linkRect = CGRect(x: kkPanel.frame.minX + 60, y: kkPanel.frame.midY + 20, width: 130, height: 18)
+        let providerToken = ObjectIdentifier(store)
+        store.registerLinkTargetProvider(providerToken) {
+            [AIAnnotationStore.LinkTarget(messageID: msgID, linkKey: "b0.mark0", markIDs: ["1"], screenRect: linkRect)]
+        }
+        defer { store.unregisterLinkTargetProvider(providerToken) }
+
+        // Hovering a mark with NO corresponding underline shows no reversed arrow.
+        store.highlight("2", messageID: msgID)
+        XCTAssertTrue(controller.activeConnectorArrows.isEmpty)
+        XCTAssertNil(store.reverseHighlightedLinkKey)
+
+        // Hovering a mark WITH a visible underline draws the reversed arrow pointing to the underline.
+        store.highlight("1", messageID: msgID)
+        XCTAssertEqual(controller.activeConnectorArrows.count, 1)
+        XCTAssertEqual(store.reverseHighlightedLinkKey, "b0.mark0")
+        let arrow = try XCTUnwrap(controller.activeConnectorArrows.first)
+        XCTAssertGreaterThan(arrow.end.x, linkRect.maxX, "Arrowhead points to the underlined response text")
+        XCTAssertGreaterThan(arrow.start.x, arrow.end.x, "Arrow originates at the screen mark")
+
+        // Turning off the setting hides the reversed arrow immediately.
+        store.reverseArrowOnAnnotationHover = false
+        XCTAssertTrue(controller.activeConnectorArrows.isEmpty)
+        XCTAssertNil(store.reverseHighlightedLinkKey)
+
+        // Re-enabling brings it back.
+        store.reverseArrowOnAnnotationHover = true
+        XCTAssertEqual(controller.activeConnectorArrows.count, 1)
+        XCTAssertEqual(store.reverseHighlightedLinkKey, "b0.mark0")
+
+        // Hovering the same link while scrolling keeps the existing connector panel and morphs in place.
+        store.highlight(nil, messageID: msgID)
+        XCTAssertTrue(controller.activeConnectorArrows.isEmpty)
+        store.setLinkHover(.init(messageID: msgID, linkKey: "b0.mark0", markIDs: ["1"], sourceRect: linkRect))
+        let originalPanel = try XCTUnwrap(controller.connectorPanels.first)
+        let originalView = try XCTUnwrap(originalPanel.contentView as? AIAnnotationConnectorOverlayView)
+        let originalLayer = try XCTUnwrap(originalView.arrowLayers.first)
+        originalLayer.sublayers?[1].removeAnimation(forKey: "drawStroke")
+
+        let scrolledRect = linkRect.offsetBy(dx: 0, dy: 24)
+        store.setLinkHover(.init(messageID: msgID, linkKey: "b0.mark0", markIDs: ["1"], sourceRect: scrolledRect))
+        XCTAssertTrue(controller.connectorPanels.first === originalPanel, "Reuses connector panel while scrolling")
+        XCTAssertTrue(originalView.arrowLayers.first === originalLayer, "Reuses arrow layers while scrolling")
+        XCTAssertNil(originalLayer.sublayers?[1].animation(forKey: "drawStroke"), "Does not spam draw-in animation on scroll")
+        XCTAssertNotNil(originalLayer.sublayers?[1].animation(forKey: "morphPath"), "Morphs arrow smoothly on scroll")
+    }
+
+    @MainActor
     func testHoveringLinkShowsConnectorOverlayAboveKKAndHighlightsAllTargetMarks() async throws {
         _ = NSApplication.shared
         let screen = try XCTUnwrap(NSScreen.main)

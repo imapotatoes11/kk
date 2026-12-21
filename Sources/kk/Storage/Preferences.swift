@@ -214,6 +214,8 @@ final class Preferences: ObservableObject {
     @Published var verifyScreenAnnotations: Bool { didSet { defaults.set(verifyScreenAnnotations, forKey: "verifyScreenAnnotations") } }
     /// Experimental: when screen marks go stale, hovering underlines or the mark card overlays the original capture with marks.
     @Published var showStaleMarksOnOriginalScreenshot: Bool { didSet { defaults.set(showStaleMarksOnOriginalScreenshot, forKey: "showStaleMarksOnOriginalScreenshot") } }
+    /// Experimental: hovering a screen mark or its chip draws a reversed arrow pointing to its underlined text in the response.
+    @Published var reverseArrowOnAnnotationHover: Bool { didSet { defaults.set(reverseArrowOnAnnotationHover, forKey: "reverseArrowOnAnnotationHover") } }
     /// Bring keyboard focus back to the popup when an answer finishes streaming.
     @Published var focusOnAnswerComplete: Bool { didSet { defaults.set(focusOnAnswerComplete, forKey: "focusOnAnswerComplete") } }
     var attachmentOptions: AttachmentLoader.Options { AttachmentLoader.Options(pdfPageImageLimit: pdfPageImageLimit) }
@@ -252,6 +254,7 @@ final class Preferences: ObservableObject {
         screenAnnotationsEnabled = defaults.bool(forKey: "screenAnnotationsEnabled")
         verifyScreenAnnotations = defaults.object(forKey: "verifyScreenAnnotations") as? Bool ?? true
         showStaleMarksOnOriginalScreenshot = defaults.bool(forKey: "showStaleMarksOnOriginalScreenshot")
+        reverseArrowOnAnnotationHover = defaults.object(forKey: "reverseArrowOnAnnotationHover") as? Bool ?? true
         screenMarkColor = ScreenMarkColor(rawValue: defaults.string(forKey: "screenMarkColor") ?? "") ?? .red
         let textScale = defaults.object(forKey: "screenMarkTextScale") as? Double ?? 1
         screenMarkTextScale = min(ScreenMarkStyle.textScales.upperBound, max(ScreenMarkStyle.textScales.lowerBound, textScale))
@@ -365,6 +368,7 @@ final class Preferences: ObservableObject {
         screenAnnotationsEnabled = false
         verifyScreenAnnotations = true
         showStaleMarksOnOriginalScreenshot = false
+        reverseArrowOnAnnotationHover = true
         screenMarkColor = .red
         screenMarkTextScale = 1
         screenMarkLineWidth = 3

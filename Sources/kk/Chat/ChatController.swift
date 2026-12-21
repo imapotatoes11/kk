@@ -132,9 +132,13 @@ final class ChatController: ObservableObject {
         staleOverlaySubscription = preferences.$showStaleMarksOnOriginalScreenshot
             .removeDuplicates()
             .sink { [weak self] enabled in self?.screenAnnotations.showStaleMarksOnOriginalScreenshot = enabled }
+        reverseArrowSubscription = preferences.$reverseArrowOnAnnotationHover
+            .removeDuplicates()
+            .sink { [weak self] enabled in self?.screenAnnotations.reverseArrowOnAnnotationHover = enabled }
     }
     private var markStyleSubscription: AnyCancellable?
     private var staleOverlaySubscription: AnyCancellable?
+    private var reverseArrowSubscription: AnyCancellable?
 
     func reset() {
         cancelRevision()

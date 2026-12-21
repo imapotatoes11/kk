@@ -15,6 +15,8 @@ struct ExperimentalSettingsView: View {
                     Toggle("Check mark placement before showing", isOn: $preferences.verifyScreenAnnotations)
                     Toggle("Show original screenshot when hovering stale marks", isOn: $preferences.showStaleMarksOnOriginalScreenshot)
                         .help("When the screen has changed since capture, hovering underlined text or the mark card overlays the original screenshot with its marks.")
+                    Toggle("Draw arrow from hovered mark to answer text", isOn: $preferences.reverseArrowOnAnnotationHover)
+                        .help("When hovering a screen mark or its chip, draws a reversed arrow back to the matching underlined text in the answer (only when a visible underline exists).")
                     Picker("Preferred mark color", selection: $preferences.screenMarkColor) {
                         ForEach(ScreenMarkColor.allCases) { color in
                             Label {
@@ -48,7 +50,7 @@ struct ExperimentalSettingsView: View {
             } header: {
                 Text("Features")
             } footer: {
-                Text("Removing the limit lets custom instructions in Inference grow past \(KKCopy.customInstructionsLimit.formatted()) characters. They're sent with every question and follow-up, so long instructions add cost and latency and use up the model's context. Turning the limit back on never cuts longer instructions; they're sent in full until you shorten them.\n\nInteractive widgets let answers include small tools such as calculators, sliders, and quizzes. They run on your Mac in a sandbox with no network access and are written by your model, so treat them like any other answer.\n\nPointing lets the model draw boxes, circles, straight or curved arrows, checkmarks, X marks, and text notes over your screen when a screen capture is attached; clicks pass through them. Checking placement sends your capture with the proposed marks back to your endpoint once more, which adds a request and a few seconds before marks appear. Turning on stale-mark hover lets you hover underlined text or the mark card after the screen changes to temporarily overlay the original capture with its marks.")
+                Text("Removing the limit lets custom instructions in Inference grow past \(KKCopy.customInstructionsLimit.formatted()) characters. They're sent with every question and follow-up, so long instructions add cost and latency and use up the model's context. Turning the limit back on never cuts longer instructions; they're sent in full until you shorten them.\n\nInteractive widgets let answers include small tools such as calculators, sliders, and quizzes. They run on your Mac in a sandbox with no network access and are written by your model, so treat them like any other answer.\n\nPointing lets the model draw boxes, circles, straight or curved arrows, checkmarks, X marks, and text notes over your screen when a screen capture is attached; clicks pass through them. Checking placement sends your capture with the proposed marks back to your endpoint once more, which adds a request and a few seconds before marks appear. Turning on stale-mark hover lets you hover underlined text or the mark card after the screen changes to temporarily overlay the original capture with its marks. Drawing an arrow from a hovered mark points from the screen mark or its chip back to its visible underlined text in the answer.")
             }
 
             PlacementSettingsSection(preferences: preferences, manager: placementManager)

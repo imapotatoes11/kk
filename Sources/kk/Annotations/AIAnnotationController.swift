@@ -12,14 +12,29 @@ final class AIAnnotationController {
     private var overlays: [(panel: NSPanel, view: AIAnnotationOverlayView)] = []
     private var staleOverlays: [(panel: NSPanel, view: AIAnnotationStaleOverlayView)] = []
     private var connectorOverlays: [(screen: NSScreen, panel: NSPanel, view: AIAnnotationConnectorOverlayView)] = []
+    private enum ConnectorDirection: Equatable {
+        case textToAnnotation
+        case annotationToText
+    }
+
+    private struct ConnectorKey: Equatable {
+        let messageID: UUID
+        let linkKey: String
+        let markIDs: [String]
+        let direction: ConnectorDirection
+    }
+
     private var activeStaleMessageID: UUID?
     private var displayedMarks: [(mark: AIAnnotation, displayFrame: CGRect)] = []
     private(set) var activeConnectorArrows: [AIAnnotationConnectorArrow] = []
+    private var activeConnectorKey: ConnectorKey?
     private var footprints: [CGRect] = []
     private var suspended = false
     private var subscriptions: Set<AnyCancellable> = []
     private var styleSubscription: Set<AnyCancellable> = []
     private var flagsMonitor: Any?
+    private var globalMouseMonitor: Any?
+    private var localMouseMonitor: Any?
     private var peekTask: Task<Void, Never>?
     private var stalenessTask: Task<Void, Never>?
     private var occlusionTask: Task<Void, Never>?
@@ -40,7 +55,8 @@ final class AIAnnotationController {
         store.onHide = { [weak self] in self?.removeOverlays() }
         store.onPeek = { [weak self] in self?.peek(for: .seconds(2.5)) }
         store.onHighlight = { [weak self] ids in self?.overlays.forEach { $0.view.highlighted = ids } }
-        store.onLinkHover = { [weak self] hover in self?.updateConnector(for: hover) }
+        store.onLinkHover = { [weak self] _ in self?.updateConnector() }
+        store.onReverseHoverChange = { [weak self] in self?.updateConnector() }
         store.onStalePreviewChange = { [weak self] in self?.updateStaleOverlays() }
         store.$markStyle.dropFirst().removeDuplicates().receive(on: RunLoop.main).sink { [weak self] _ in
             // Redraw with the new color, text size, or line weight.
@@ -194,6 +210,37 @@ final class AIAnnotationController {
                 return event
             }
         }
+        if globalMouseMonitor == nil {
+            globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.updateScreenMarkHover(at: NSEvent.mouseLocation)
+                }
+            }
+        }
+        if localMouseMonitor == nil {
+            localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
+                guard let self, self.isVisible else { return event }
+                self.updateScreenMarkHover(at: NSEvent.mouseLocation)
+                return event
+            }
+        }
+    }
+
+    private func updateScreenMarkHover(at screenPoint: CGPoint) {
+        guard !suspended, isVisible, store.reverseArrowOnAnnotationHover, let messageID = shownMessageID else {
+            store.setScreenHoveredMark(nil, messageID: nil)
+            return
+        }
+        // Ignore marks hidden behind kk's own panel while the user interacts with kk.
+        if let panel = panelController?.panel, panel.isVisible, panel.frame.contains(screenPoint) {
+            store.setScreenHoveredMark(nil, messageID: nil)
+            return
+        }
+        if let hit = AIAnnotationConnectorGeometry.hitTest(screenPoint: screenPoint, in: displayedMarks, markStyle: store.markStyle) {
+            store.setScreenHoveredMark(hit.mark.id, messageID: messageID)
+        } else {
+            store.setScreenHoveredMark(nil, messageID: nil)
+        }
     }
 
     private func scheduleOcclusionCheck() {
@@ -255,9 +302,7 @@ final class AIAnnotationController {
         suspended = false
         orderOverlays()
         updateStaleOverlays()
-        if let hover = store.hoveredLink {
-            updateConnector(for: hover)
-        }
+        updateConnector()
     }
 
     /// Best-effort display match for stale screenshot overlays when display geometry may have changed.
@@ -360,25 +405,63 @@ final class AIAnnotationController {
         activeStaleMessageID = nil
     }
 
-    private func updateConnector(for hover: AIAnnotationStore.LinkHover?) {
-        guard !suspended, let hover, isVisible, hover.messageID == shownMessageID else {
+    private func updateConnector() {
+        guard !suspended, isVisible, let shownID = shownMessageID else {
             removeConnectorOverlays()
             return
         }
-        let requested = Set(hover.markIDs)
-        let targets = displayedMarks.filter { requested.contains($0.mark.id) }
-        let arrows = targets.compactMap { target in
-            AIAnnotationConnectorGeometry.arrow(
-                from: hover.sourceRect,
-                to: target.mark,
-                displayFrame: target.displayFrame,
-                markStyle: store.markStyle
+
+        let arrows: [AIAnnotationConnectorArrow]
+        let nextKey: ConnectorKey
+        let reverseHighlightKey: String?
+
+        if let hover = store.hoveredLink, hover.messageID == shownID {
+            let requested = Set(hover.markIDs)
+            let targets = displayedMarks.filter { requested.contains($0.mark.id) }
+            arrows = targets.compactMap { target in
+                AIAnnotationConnectorGeometry.arrow(
+                    from: hover.sourceRect,
+                    to: target.mark,
+                    displayFrame: target.displayFrame,
+                    markStyle: store.markStyle
+                )
+            }
+            nextKey = ConnectorKey(
+                messageID: hover.messageID,
+                linkKey: hover.linkKey,
+                markIDs: arrows.map(\.markID),
+                direction: .textToAnnotation
             )
+            reverseHighlightKey = nil
+        } else if let reverse = store.activeReverseHover, reverse.messageID == shownID,
+                  let target = store.linkTarget(for: reverse.markID, in: reverse.messageID),
+                  let source = displayedMarks.first(where: { $0.mark.id == reverse.markID || $0.mark.id.caseInsensitiveCompare(reverse.markID) == .orderedSame }),
+                  let arrow = AIAnnotationConnectorGeometry.reversedArrow(
+                      from: source.mark,
+                      to: target.screenRect,
+                      displayFrame: source.displayFrame,
+                      markStyle: store.markStyle
+                  ) {
+            arrows = [arrow]
+            nextKey = ConnectorKey(
+                messageID: reverse.messageID,
+                linkKey: target.linkKey,
+                markIDs: [source.mark.id],
+                direction: .annotationToText
+            )
+            reverseHighlightKey = target.linkKey
+        } else {
+            removeConnectorOverlays()
+            return
         }
+
         guard !arrows.isEmpty else {
             removeConnectorOverlays()
             return
         }
+        store.setReverseHighlightedLinkKey(reverseHighlightKey)
+        let shouldMorph = (activeConnectorKey == nextKey) && !connectorOverlays.isEmpty
+        activeConnectorKey = nextKey
         activeConnectorArrows = arrows
         let unionBounds = arrows.reduce(into: CGRect.null) { $0 = $0.union($1.boundingRect) }
         let screens = NSScreen.screens.filter { $0.frame.intersects(unionBounds) }
@@ -393,15 +476,22 @@ final class AIAnnotationController {
         ) + 2)
         let lineWidth = store.markStyle.lineWidth
 
-        // Reuse existing connector panels for matching screens to keep hover redraws instant.
-        let animate = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        // Reuse existing connector panels for matching screens to keep hover redraws and scroll morphs instant.
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         var nextOverlays: [(screen: NSScreen, panel: NSPanel, view: AIAnnotationConnectorOverlayView)] = []
         for screen in screens {
             if let existing = connectorOverlays.first(where: { $0.screen == screen }) {
-                let arrowsChanged = existing.view.arrows != arrows
+                let mode: AIAnnotationConnectorOverlayView.UpdateMode
+                if reduceMotion {
+                    mode = .immediate
+                } else if shouldMorph {
+                    mode = .morph
+                } else {
+                    mode = .drawIn
+                }
                 existing.panel.level = connectorLevel
                 existing.panel.setFrame(screen.frame, display: false)
-                existing.view.setArrows(arrows, origin: screen.frame.origin, lineWidth: lineWidth, animated: animate && arrowsChanged)
+                existing.view.updateArrows(arrows, origin: screen.frame.origin, lineWidth: lineWidth, mode: mode)
                 existing.panel.orderFrontRegardless()
                 nextOverlays.append(existing)
             } else {
@@ -421,7 +511,7 @@ final class AIAnnotationController {
                 panel.setFrame(screen.frame, display: false)
                 panel.alphaValue = 1
                 panel.orderFrontRegardless()
-                view.setArrows(arrows, origin: screen.frame.origin, lineWidth: lineWidth, animated: animate)
+                view.updateArrows(arrows, origin: screen.frame.origin, lineWidth: lineWidth, mode: reduceMotion ? .immediate : .drawIn)
                 nextOverlays.append((screen, panel, view))
             }
         }
@@ -440,6 +530,8 @@ final class AIAnnotationController {
         }
         connectorOverlays = []
         activeConnectorArrows = []
+        activeConnectorKey = nil
+        store.setReverseHighlightedLinkKey(nil)
     }
 
     private func removeOverlays() {
@@ -456,6 +548,8 @@ final class AIAnnotationController {
         occlusionTask?.cancel()
         peekTask?.cancel()
         if let flagsMonitor { NSEvent.removeMonitor(flagsMonitor); self.flagsMonitor = nil }
+        if let globalMouseMonitor { NSEvent.removeMonitor(globalMouseMonitor); self.globalMouseMonitor = nil }
+        if let localMouseMonitor { NSEvent.removeMonitor(localMouseMonitor); self.localMouseMonitor = nil }
         if wasVisible {
             panelController?.setPeeking(false)
             panelController?.screenMarksActive = false

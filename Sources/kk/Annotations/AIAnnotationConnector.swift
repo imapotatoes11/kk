@@ -33,42 +33,8 @@ enum AIAnnotationConnectorGeometry {
 
         let targetLocal = AIAnnotationRenderer.shapeRect(mark, size: displayFrame.size, scale: 1)
         let targetScreen = AIAnnotationGeometry.screenRect(targetLocal, display: displayFrame)
-        let targetCenter: CGPoint = {
-            switch mark.shape {
-            case .arrow(_, let to, _):
-                let tip = AIAnnotationGeometry.point(to, in: displayFrame.size)
-                return CGPoint(x: displayFrame.minX + tip.x, y: displayFrame.minY + tip.y)
-            case .point(let p), .check(let p, _), .cross(let p, _), .text(let p, _):
-                let center = AIAnnotationGeometry.point(p, in: displayFrame.size)
-                return CGPoint(x: displayFrame.minX + center.x, y: displayFrame.minY + center.y)
-            case .box, .ellipse:
-                return CGPoint(x: targetScreen.midX, y: targetScreen.midY)
-            }
-        }()
-
-        let dx = targetCenter.x - sourceRect.midX
-        let dy = targetCenter.y - sourceRect.midY
-        let horizontal = abs(dx) >= max(sourceRect.width * 0.3, 24)
-
-        let start: CGPoint
-        let departureDir: CGPoint
-        if horizontal {
-            if dx >= 0 {
-                start = CGPoint(x: sourceRect.maxX + 4, y: sourceRect.midY)
-                departureDir = CGPoint(x: 1, y: 0)
-            } else {
-                start = CGPoint(x: sourceRect.minX - 4, y: sourceRect.midY)
-                departureDir = CGPoint(x: -1, y: 0)
-            }
-        } else {
-            if dy >= 0 {
-                start = CGPoint(x: sourceRect.midX, y: sourceRect.maxY + 3)
-                departureDir = CGPoint(x: 0, y: 1)
-            } else {
-                start = CGPoint(x: sourceRect.midX, y: sourceRect.minY - 3)
-                departureDir = CGPoint(x: 0, y: -1)
-            }
-        }
+        let targetCenter = markCenter(for: mark, targetScreen: targetScreen, displayFrame: displayFrame)
+        let (start, departureDir, horizontal) = textEdge(for: sourceRect, facing: targetCenter)
 
         let end = targetEndpoint(for: mark, targetScreen: targetScreen, targetCenter: targetCenter, from: start, lineWidth: markStyle.lineWidth)
         let distance = hypot(end.x - start.x, end.y - start.y)
@@ -86,26 +52,15 @@ enum AIAnnotationConnectorGeometry {
             y: start.y + departureDir.y * handle1 + arcLift
         )
 
-        let approachVec = CGPoint(x: end.x - targetCenter.x, y: end.y - targetCenter.y)
-        let approachLen = hypot(approachVec.x, approachVec.y)
-        let control2: CGPoint
-        if approachLen > 1 {
-            let nx = approachVec.x / approachLen
-            let ny = approachVec.y / approachLen
-            let backX = control1.x - end.x
-            let backY = control1.y - end.y
-            let backLen = max(1, hypot(backX, backY))
-            let bx = backX / backLen
-            let by = backY / backLen
-            let mixX = nx * 0.6 + bx * 0.4
-            let mixY = ny * 0.6 + by * 0.4
-            let mixLen = max(0.001, hypot(mixX, mixY))
-            control2 = CGPoint(x: end.x + (mixX / mixLen) * handle2, y: end.y + (mixY / mixLen) * handle2 + arcLift * 0.5)
-        } else {
-            let dirX = (start.x - end.x) / distance
-            let dirY = (start.y - end.y) / distance
-            control2 = CGPoint(x: end.x + dirX * handle2, y: end.y + dirY * handle2 + arcLift * 0.5)
-        }
+        let control2 = markHandle(
+            edgePoint: end,
+            center: targetCenter,
+            toward: control1,
+            fallbackOrigin: start,
+            distance: distance,
+            handleLength: handle2,
+            arcLift: arcLift * 0.5
+        )
 
         return AIAnnotationConnectorArrow(
             markID: mark.id,
@@ -115,6 +70,186 @@ enum AIAnnotationConnectorGeometry {
             end: end,
             color: mark.paint
         )
+    }
+
+    /// Builds a reversed curved arrow from a hovered screen mark back to its underlined text in the response.
+    static func reversedArrow(
+        from mark: AIAnnotation,
+        to targetTextRect: CGRect,
+        displayFrame: CGRect,
+        markStyle: ScreenMarkStyle = ScreenMarkStyle()
+    ) -> AIAnnotationConnectorArrow? {
+        guard !targetTextRect.isEmpty, !displayFrame.isEmpty else { return nil }
+
+        let targetLocal = AIAnnotationRenderer.shapeRect(mark, size: displayFrame.size, scale: 1)
+        let targetScreen = AIAnnotationGeometry.screenRect(targetLocal, display: displayFrame)
+        let center = markCenter(for: mark, targetScreen: targetScreen, displayFrame: displayFrame)
+        let (end, textNormal, horizontal) = textEdge(for: targetTextRect, facing: center)
+
+        let start = targetEndpoint(for: mark, targetScreen: targetScreen, targetCenter: center, from: end, lineWidth: markStyle.lineWidth)
+        let distance = hypot(end.x - start.x, end.y - start.y)
+        guard distance >= 12 else { return nil }
+
+        let handle1 = min(130, max(32, distance * 0.32))
+        let handle2 = min(150, max(36, distance * 0.38))
+
+        let arcLift: CGFloat = horizontal
+            ? (abs(end.y - start.y) < 40 ? min(32, max(16, distance * 0.08)) : 0)
+            : 0
+        let control2 = CGPoint(
+            x: end.x + textNormal.x * handle2,
+            y: end.y + textNormal.y * handle2 + arcLift
+        )
+        let control1 = markHandle(
+            edgePoint: start,
+            center: center,
+            toward: control2,
+            fallbackOrigin: end,
+            distance: distance,
+            handleLength: handle1,
+            arcLift: arcLift * 0.5
+        )
+
+        return AIAnnotationConnectorArrow(
+            markID: mark.id,
+            start: start,
+            control1: control1,
+            control2: control2,
+            end: end,
+            color: mark.paint
+        )
+    }
+
+    /// Returns the most specific visible screen mark containing `screenPoint`, if any.
+    static func hitTest(
+        screenPoint: CGPoint,
+        in marks: [(mark: AIAnnotation, displayFrame: CGRect)],
+        markStyle: ScreenMarkStyle = ScreenMarkStyle()
+    ) -> (mark: AIAnnotation, displayFrame: CGRect)? {
+        var best: (entry: (mark: AIAnnotation, displayFrame: CGRect), score: CGFloat)?
+        for entry in marks {
+            let mark = entry.mark
+            let displayFrame = entry.displayFrame
+            guard !displayFrame.isEmpty else { continue }
+            let targetLocal = AIAnnotationRenderer.shapeRect(mark, size: displayFrame.size, scale: 1)
+            let targetScreen = AIAnnotationGeometry.screenRect(targetLocal, display: displayFrame)
+            let center = markCenter(for: mark, targetScreen: targetScreen, displayFrame: displayFrame)
+            let pad = max(8, markStyle.lineWidth + 5)
+
+            let hit: Bool
+            let score: CGFloat
+            switch mark.shape {
+            case .box, .text:
+                let expanded = targetScreen.insetBy(dx: -pad, dy: -pad)
+                hit = expanded.contains(screenPoint)
+                score = expanded.width * expanded.height
+            case .ellipse:
+                let expanded = targetScreen.insetBy(dx: -pad, dy: -pad)
+                let rx = max(1, expanded.width / 2)
+                let ry = max(1, expanded.height / 2)
+                let nx = (screenPoint.x - expanded.midX) / rx
+                let ny = (screenPoint.y - expanded.midY) / ry
+                hit = (nx * nx + ny * ny) <= 1.0
+                score = expanded.width * expanded.height
+            case .point:
+                let radius = max(18, 14 + pad)
+                hit = hypot(screenPoint.x - center.x, screenPoint.y - center.y) <= radius
+                score = radius * radius
+            case .check, .cross:
+                let radius = max(18, targetScreen.width / 2 + pad)
+                hit = hypot(screenPoint.x - center.x, screenPoint.y - center.y) <= radius
+                score = radius * radius
+            case .arrow(let from, let to, _):
+                let p1Local = AIAnnotationGeometry.point(from, in: displayFrame.size)
+                let p2Local = AIAnnotationGeometry.point(to, in: displayFrame.size)
+                let p1 = CGPoint(x: displayFrame.minX + p1Local.x, y: displayFrame.minY + p1Local.y)
+                let p2 = CGPoint(x: displayFrame.minX + p2Local.x, y: displayFrame.minY + p2Local.y)
+                let segDist = distanceToSegment(screenPoint, from: p1, to: p2)
+                hit = segDist <= max(14, pad + 4) || targetScreen.insetBy(dx: -pad, dy: -pad).contains(screenPoint)
+                let len = max(1, hypot(p2.x - p1.x, p2.y - p1.y))
+                score = len * (pad * 2)
+            }
+
+            if hit {
+                if let currentBest = best {
+                    if score < currentBest.score { best = (entry, score) }
+                } else {
+                    best = (entry, score)
+                }
+            }
+        }
+        return best?.entry
+    }
+
+    private static func distanceToSegment(_ p: CGPoint, from a: CGPoint, to b: CGPoint) -> CGFloat {
+        let vx = b.x - a.x
+        let vy = b.y - a.y
+        let lenSq = vx * vx + vy * vy
+        guard lenSq > 0.001 else { return hypot(p.x - a.x, p.y - a.y) }
+        let t = max(0, min(1, ((p.x - a.x) * vx + (p.y - a.y) * vy) / lenSq))
+        return hypot(p.x - (a.x + vx * t), p.y - (a.y + vy * t))
+    }
+
+    private static func markCenter(for mark: AIAnnotation, targetScreen: CGRect, displayFrame: CGRect) -> CGPoint {
+        switch mark.shape {
+        case .arrow(_, let to, _):
+            let tip = AIAnnotationGeometry.point(to, in: displayFrame.size)
+            return CGPoint(x: displayFrame.minX + tip.x, y: displayFrame.minY + tip.y)
+        case .point(let p), .check(let p, _), .cross(let p, _), .text(let p, _):
+            let center = AIAnnotationGeometry.point(p, in: displayFrame.size)
+            return CGPoint(x: displayFrame.minX + center.x, y: displayFrame.minY + center.y)
+        case .box, .ellipse:
+            return CGPoint(x: targetScreen.midX, y: targetScreen.midY)
+        }
+    }
+
+    private static func textEdge(for rect: CGRect, facing other: CGPoint) -> (point: CGPoint, normal: CGPoint, horizontal: Bool) {
+        let dx = other.x - rect.midX
+        let dy = other.y - rect.midY
+        let horizontal = abs(dx) >= max(rect.width * 0.3, 24)
+        if horizontal {
+            if dx >= 0 {
+                return (CGPoint(x: rect.maxX + 4, y: rect.midY), CGPoint(x: 1, y: 0), true)
+            } else {
+                return (CGPoint(x: rect.minX - 4, y: rect.midY), CGPoint(x: -1, y: 0), true)
+            }
+        } else {
+            if dy >= 0 {
+                return (CGPoint(x: rect.midX, y: rect.maxY + 3), CGPoint(x: 0, y: 1), false)
+            } else {
+                return (CGPoint(x: rect.midX, y: rect.minY - 3), CGPoint(x: 0, y: -1), false)
+            }
+        }
+    }
+
+    private static func markHandle(
+        edgePoint: CGPoint,
+        center: CGPoint,
+        toward: CGPoint,
+        fallbackOrigin: CGPoint,
+        distance: CGFloat,
+        handleLength: CGFloat,
+        arcLift: CGFloat
+    ) -> CGPoint {
+        let approachVec = CGPoint(x: edgePoint.x - center.x, y: edgePoint.y - center.y)
+        let approachLen = hypot(approachVec.x, approachVec.y)
+        if approachLen > 1 {
+            let nx = approachVec.x / approachLen
+            let ny = approachVec.y / approachLen
+            let backX = toward.x - edgePoint.x
+            let backY = toward.y - edgePoint.y
+            let backLen = max(1, hypot(backX, backY))
+            let bx = backX / backLen
+            let by = backY / backLen
+            let mixX = nx * 0.6 + bx * 0.4
+            let mixY = ny * 0.6 + by * 0.4
+            let mixLen = max(0.001, hypot(mixX, mixY))
+            return CGPoint(x: edgePoint.x + (mixX / mixLen) * handleLength, y: edgePoint.y + (mixY / mixLen) * handleLength + arcLift)
+        } else {
+            let dirX = (fallbackOrigin.x - edgePoint.x) / distance
+            let dirY = (fallbackOrigin.y - edgePoint.y) / distance
+            return CGPoint(x: edgePoint.x + dirX * handleLength, y: edgePoint.y + dirY * handleLength + arcLift)
+        }
     }
 
     private static func targetEndpoint(
@@ -170,8 +305,12 @@ enum AIAnnotationConnectorGeometry {
 
 enum AIAnnotationConnectorAnimation {
     static let drawDuration: CFTimeInterval = 0.34
+    static let morphDuration: CFTimeInterval = 0.09
     static var drawTimingFunction: CAMediaTimingFunction {
         CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.3, 1.0)
+    }
+    static var morphTimingFunction: CAMediaTimingFunction {
+        CAMediaTimingFunction(name: .easeOut)
     }
     static let arrowStagger: CFTimeInterval = 0.035
     static let maxStaggerIndex = 4
@@ -408,15 +547,108 @@ final class AIAnnotationConnectorOverlayView: NSView {
         updateContentsScale()
     }
 
+    enum UpdateMode {
+        case immediate
+        case drawIn
+        case morph
+    }
+
     func setArrows(_ newArrows: [AIAnnotationConnectorArrow], origin: CGPoint, lineWidth newLineWidth: CGFloat, animated: Bool) {
+        updateArrows(newArrows, origin: origin, lineWidth: newLineWidth, mode: animated ? .drawIn : .immediate)
+    }
+
+    func updateArrows(_ newArrows: [AIAnnotationConnectorArrow], origin: CGPoint, lineWidth newLineWidth: CGFloat, mode: UpdateMode) {
         let changed = arrows != newArrows || screenOrigin != origin || lineWidth != newLineWidth
-        guard changed || animated else { return }
+        guard changed || mode == .drawIn else { return }
+
+        let canMorph = mode == .morph
+            && arrowLayers.count == newArrows.count
+            && zip(arrows, newArrows).allSatisfy { $0.markID == $1.markID }
+
         isBatchUpdating = true
         arrows = newArrows
         screenOrigin = origin
         lineWidth = newLineWidth
         isBatchUpdating = false
-        rebuildArrowLayers(animated: animated)
+
+        if canMorph {
+            morphArrowLayers()
+        } else {
+            rebuildArrowLayers(animated: mode == .drawIn)
+        }
+    }
+
+    private func morphArrowLayers() {
+        wantsLayer = true
+        let timing = AIAnnotationConnectorAnimation.morphTimingFunction
+        let duration = AIAnnotationConnectorAnimation.morphDuration
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for (container, arrow) in zip(arrowLayers, arrows) {
+            guard let sublayers = container.sublayers, sublayers.count == 4,
+                  let casingLayer = sublayers[0] as? CAShapeLayer,
+                  let shaftLayer = sublayers[1] as? CAShapeLayer,
+                  let headLayer = sublayers[3] as? CAShapeLayer else {
+                CATransaction.commit()
+                rebuildArrowLayers(animated: false)
+                return
+            }
+            let dotContainer = sublayers[2]
+            let geom = AIAnnotationConnectorRenderer.geometry(for: arrow, origin: screenOrigin, lineWidth: lineWidth)
+            let color = arrow.color.cgColor
+
+            let casingFromPath = (casingLayer.presentation() ?? casingLayer).path ?? geom.shaft
+            casingLayer.path = geom.shaft
+            casingLayer.lineWidth = geom.strokeWidth + 2.5
+            let casingMorph = CABasicAnimation(keyPath: "path")
+            casingMorph.fromValue = casingFromPath
+            casingMorph.toValue = geom.shaft
+            casingMorph.duration = duration
+            casingMorph.timingFunction = timing
+            casingLayer.add(casingMorph, forKey: "morphPath")
+
+            let shaftFromPath = (shaftLayer.presentation() ?? shaftLayer).path ?? geom.shaft
+            shaftLayer.path = geom.shaft
+            shaftLayer.lineWidth = geom.strokeWidth
+            shaftLayer.strokeColor = color
+            let shaftMorph = CABasicAnimation(keyPath: "path")
+            shaftMorph.fromValue = shaftFromPath
+            shaftMorph.toValue = geom.shaft
+            shaftMorph.duration = duration
+            shaftMorph.timingFunction = timing
+            shaftLayer.add(shaftMorph, forKey: "morphPath")
+
+            let dotFromPos = (dotContainer.presentation() ?? dotContainer).position
+            dotContainer.position = geom.start
+            let dotMorph = CABasicAnimation(keyPath: "position")
+            dotMorph.fromValue = dotFromPos
+            dotMorph.toValue = geom.start
+            dotMorph.duration = duration
+            dotMorph.timingFunction = timing
+            dotContainer.add(dotMorph, forKey: "morphPosition")
+
+            let headFromPos = (headLayer.presentation() ?? headLayer).position
+            let headFromPath = (headLayer.presentation() ?? headLayer).path ?? geom.localHead
+            headLayer.position = geom.shaftEnd
+            headLayer.path = geom.localHead
+            headLayer.fillColor = color
+
+            let headPosMorph = CABasicAnimation(keyPath: "position")
+            headPosMorph.fromValue = headFromPos
+            headPosMorph.toValue = geom.shaftEnd
+            headPosMorph.duration = duration
+            headPosMorph.timingFunction = timing
+            headLayer.add(headPosMorph, forKey: "morphPosition")
+
+            let headPathMorph = CABasicAnimation(keyPath: "path")
+            headPathMorph.fromValue = headFromPath
+            headPathMorph.toValue = geom.localHead
+            headPathMorph.duration = duration
+            headPathMorph.timingFunction = timing
+            headLayer.add(headPathMorph, forKey: "morphPath")
+        }
+        CATransaction.commit()
     }
 
     private func updateContentsScale() {

@@ -207,6 +207,8 @@ struct KKInlineTextRenderer: TextRenderer {
 
 private struct KKInlineHoverTracker: NSViewRepresentable {
     let hitMap: KKInlineHitMap
+    let messageID: UUID?
+    let store: AIAnnotationStore
     let onHover: @MainActor (String, [String], CGRect) -> Void
     let onExit: @MainActor (String) -> Void
     let onClick: @MainActor ([String], String, CGRect) -> Void
@@ -214,6 +216,8 @@ private struct KKInlineHoverTracker: NSViewRepresentable {
     func makeNSView(context: Context) -> HoverTrackerNSView {
         let view = HoverTrackerNSView()
         view.hitMap = hitMap
+        view.messageID = messageID
+        view.annotationStore = store
         view.onHover = onHover
         view.onExit = onExit
         view.onClick = onClick
@@ -222,6 +226,8 @@ private struct KKInlineHoverTracker: NSViewRepresentable {
 
     func updateNSView(_ nsView: HoverTrackerNSView, context: Context) {
         nsView.hitMap = hitMap
+        nsView.messageID = messageID
+        nsView.annotationStore = store
         nsView.onHover = onHover
         nsView.onExit = onExit
         nsView.onClick = onClick
@@ -230,6 +236,15 @@ private struct KKInlineHoverTracker: NSViewRepresentable {
 
 final class HoverTrackerNSView: NSView {
     var hitMap: KKInlineHitMap?
+    var messageID: UUID?
+    weak var annotationStore: AIAnnotationStore? {
+        didSet {
+            if oldValue !== annotationStore {
+                oldValue?.unregisterLinkTargetProvider(ObjectIdentifier(self))
+                if window != nil { registerProviderIfNeeded() }
+            }
+        }
+    }
     var onHover: (@MainActor (String, [String], CGRect) -> Void)?
     var onExit: (@MainActor (String) -> Void)?
     var onClick: (@MainActor ([String], String, CGRect) -> Void)?
@@ -260,9 +275,11 @@ final class HoverTrackerNSView: NSView {
         super.viewDidMoveToWindow()
         removeObservers()
         guard window != nil else {
+            annotationStore?.unregisterLinkTargetProvider(ObjectIdentifier(self))
             clearActiveHover()
             return
         }
+        registerProviderIfNeeded()
         if let clipView = enclosingScrollView?.contentView {
             clipView.postsBoundsChangedNotifications = true
             scrollObserver = NotificationCenter.default.addObserver(
@@ -270,7 +287,7 @@ final class HoverTrackerNSView: NSView {
                 object: clipView,
                 queue: .main
             ) { [weak self] _ in
-                MainActor.assumeIsolated { self?.clearActiveHover() }
+                MainActor.assumeIsolated { self?.handleScrollChanged() }
             }
         }
     }
@@ -278,6 +295,35 @@ final class HoverTrackerNSView: NSView {
     deinit {
         if let scrollObserver { NotificationCenter.default.removeObserver(scrollObserver) }
         if let clickMonitor { NSEvent.removeMonitor(clickMonitor) }
+    }
+
+    private func registerProviderIfNeeded() {
+        guard let store = annotationStore else { return }
+        store.registerLinkTargetProvider(ObjectIdentifier(self)) { [weak self] in
+            self?.visibleLinkTargets() ?? []
+        }
+    }
+
+    private func visibleLinkTargets() -> [AIAnnotationStore.LinkTarget] {
+        guard let window, window.isVisible, let hitMap else { return [] }
+        return hitMap.allSlices().compactMap { slice in
+            guard visibleRect.intersects(slice.rect),
+                  let rect = screenRect(for: slice.rect) else { return nil }
+            return AIAnnotationStore.LinkTarget(
+                messageID: messageID,
+                linkKey: slice.linkKey,
+                markIDs: slice.markIDs,
+                screenRect: rect
+            )
+        }
+    }
+
+    private func handleScrollChanged() {
+        if activeLinkKey != nil, let window {
+            let localPoint = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+            updateHover(at: localPoint)
+        }
+        annotationStore?.notifyLinkLayoutChanged()
     }
 
     private func removeObservers() {
@@ -868,7 +914,7 @@ private struct KKRichInlineTextView: View {
 
     var body: some View {
         let activeHoverKey: String? = hasMarkLinks
-            ? (localHoveredLinkKey ?? annotationStore?.hoveredLink?.linkKey)
+            ? (localHoveredLinkKey ?? annotationStore?.hoveredLink?.linkKey ?? annotationStore?.reverseHighlightedLinkKey)
             : nil
 
         richText
@@ -884,6 +930,8 @@ private struct KKRichInlineTextView: View {
                 if hasMarkLinks, let store = annotationStore {
                     KKInlineHoverTracker(
                         hitMap: hitMap,
+                        messageID: messageID,
+                        store: store,
                         onHover: { linkKey, markIDs, screenRect in
                             localHoveredLinkKey = linkKey
                             guard let resolved = store.resolveMarks(for: markIDs, in: messageID) else { return }
