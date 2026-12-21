@@ -9,6 +9,7 @@ final class PanelController: NSObject, NSWindowDelegate {
     private let preferences: Preferences
     private var preferenceSubscription: AnyCancellable?
     private var lastPopupSize: PopupSize
+    private var lastPlacementSelection: PlacementSelection
     private(set) var expandsToFit = false
     private var expansionAnchor: NSRect?
     private var hasExpanded = false
@@ -21,6 +22,7 @@ final class PanelController: NSObject, NSWindowDelegate {
     private var frameAnimation: Task<Void, Never>?
     private var animationTarget: NSRect?
     private let alignmentGuides = PanelAlignmentGuides()
+    let originalOutline = OriginalPlacementOutlineController()
     private(set) var isDragging = false
     private(set) var currentSnap: PanelSnapResult?
     private var dragScreen: NSScreen?
@@ -29,15 +31,25 @@ final class PanelController: NSObject, NSWindowDelegate {
         let map: BlankMap
         let region: CGRect
         let base: CGRect
+        let original: CGRect
     }
     private var blankPlacement: BlankPlacement?
     var hasBlankPlacement: Bool { blankPlacement != nil }
     /// The window the user was working in when kk opened. Blank-space placement avoids it.
     var avoidedWindowFrame: CGRect?
+    /// Reliably known focused-editor or caret bounds in global AppKit coordinates, if provided.
+    /// Never requests additional permissions.
+    var protectedEditorRect: CGRect?
     private var placementTask: Task<Void, Never>?
+    private var modelPlacementTask: Task<Void, Never>?
+    private(set) var hasTypedInInvocation = false
+    private(set) var lastPlacementDecision: PlacementDecisionResult?
     let earlyTyping = EarlyTypingBuffer()
     private var placementID = UUID()
     private let placementCapture: @Sendable (CGDirectDisplayID?) async throws -> CGImage
+    private let placementScorer: (any PlacementScoring)?
+    private let placementStorageDirectory: URL
+    private let placementDeadlineOverride: Duration?
     var onDismiss: (() -> Void)?
     var annotationLayerActive = false {
         didSet { applyWindowAppearance(); if isVisible { applyLayout() } }
@@ -64,11 +76,22 @@ final class PanelController: NSObject, NSWindowDelegate {
     /// layout resets the window's own `minSize`.
     private(set) var minimumSize = NSSize(width: minimumWidth, height: 56)
 
-    init(preferences: Preferences = Preferences(), placementCapture: @escaping @Sendable (CGDirectDisplayID?) async throws -> CGImage = { try await ScreenCaptureService().capturePlacementImage(displayID: $0) }) {
+    init(
+        preferences: Preferences = Preferences(),
+        placementCapture: @escaping @Sendable (CGDirectDisplayID?) async throws -> CGImage = { try await ScreenCaptureService().capturePlacementImage(displayID: $0) },
+        placementScorer: (any PlacementScoring)? = nil,
+        placementStorageDirectory: URL = PlacementStorage.defaultBaseDirectory,
+        placementDeadlineOverride: Duration? = nil
+    ) {
         self.preferences = preferences
         self.placementCapture = placementCapture
+        self.placementScorer = placementScorer
+        self.placementStorageDirectory = placementStorageDirectory
+        self.placementDeadlineOverride = placementDeadlineOverride
         lastPopupSize = preferences.popupSize
+        lastPlacementSelection = preferences.placementSelection
         super.init()
+        earlyTyping.onUserTyping = { [weak self] in self?.notifyUserTyping() }
         preferenceSubscription = preferences.objectWillChange
             .receive(on: RunLoop.main)
             .sink { [weak self] in self?.applyPreferences() }
@@ -88,6 +111,9 @@ final class PanelController: NSObject, NSWindowDelegate {
         responseWidth = nil
         responseStreaming = false
         blankPlacement = nil
+        lastPlacementDecision = nil
+        hasTypedInInvocation = false
+        originalOutline.hide()
         lastOpeningWidth = preferences.openingWidth
         minimumContentHeight = preferences.popupSize == .compact ? 56 : 121
         lastPopupSize = preferences.popupSize
@@ -121,14 +147,26 @@ final class PanelController: NSObject, NSWindowDelegate {
         earlyTyping.end()
         cancelPlacement()
         blankPlacement = nil
+        lastPlacementDecision = nil
+        originalOutline.hide()
         endDrag(restoreLayout: false)
         stopFrameAnimation()
         panel?.orderOut(nil)
     }
 
+    /// Called on the first keystroke or text edit during an invocation so the panel never moves while typing.
+    func notifyUserTyping() {
+        guard !hasTypedInInvocation else { return }
+        hasTypedInInvocation = true
+        cancelModelPlacement()
+    }
+
     /// Re-scan only on explicit open/send events, never on streaming tokens.
     func moveToBlankSpace() {
         cancelPlacement()
+        originalOutline.hide()
+        lastPlacementDecision = nil
+        hasTypedInInvocation = false
         // A size or position the user chose by hand stays put for follow-up questions.
         guard !hasUserResized else { return }
         guard preferences.placeInBlankSpace, let panel, panel.isVisible,
@@ -138,9 +176,15 @@ final class PanelController: NSObject, NSWindowDelegate {
         let safeBounds = automaticBounds(on: screen)
         let preferred = NSPoint(x: panel.frame.midX, y: panel.frame.midY)
         let avoided = avoidedWindowFrame
+        let protectedRect = protectedEditorRect
         let width = min(preferences.openingWidth, visibleFrame.width - 32)
         let minimum = CGSize(width: min(Self.minimumWidth, width), height: Self.minimumChatHeight)
         let id = placementID
+        let selection = preferences.placementSelection
+        lastPlacementSelection = selection
+        let scorer = placementScorer
+        let storageDir = placementStorageDirectory
+        let deadlineOverride = placementDeadlineOverride
         placementTask = Task { @MainActor [weak self, placementCapture] in
             do {
                 let image = try await placementCapture(displayID)
@@ -152,7 +196,7 @@ final class PanelController: NSObject, NSWindowDelegate {
                     // Score a typical chat height, so the spot also has room to grow after sending.
                     let probe = BlankSpaceFinder.placement(of: CGSize(width: width, height: min(region.height, 360)),
                         in: map, region: region, avoiding: avoided, near: preferred)
-                    return BlankPlacement(map: map, region: region, base: probe)
+                    return BlankPlacement(map: map, region: region, base: probe, original: probe)
                 }.value
                 try Task.checkCancellation()
                 guard let self, self.placementID == id, self.preferences.placeInBlankSpace,
@@ -161,10 +205,111 @@ final class PanelController: NSObject, NSWindowDelegate {
                       DisplayResolver.displayID(for: currentScreen) == displayID,
                       currentScreen.frame == screenFrame, currentScreen.visibleFrame == visibleFrame else { return }
                 self.placementTask = nil
+                guard let placement else { return }
                 self.stopFrameAnimation()
                 self.blankPlacement = placement
                 self.hasUserResized = false
                 self.applyLayout()
+
+                // Optional local decision-model refinement: never downloads, never blocks cold loads,
+                // runs at most one off-main-thread inference, and applies only before deadline & typing.
+                guard let spec = selection.modelSpec,
+                      let scorer,
+                      !self.hasTypedInInvocation,
+                      self.preferences.placementSelection == selection,
+                      PlacementStorage.isModelReady(spec, baseDirectory: storageDir) else {
+                    return
+                }
+                let isWarm = await scorer.isModelLoaded(spec)
+                guard isWarm,
+                      !Task.isCancelled,
+                      self.placementID == id,
+                      !self.hasTypedInInvocation,
+                      self.preferences.placementSelection == selection,
+                      self.isVisible, !self.isDragging, !self.hasUserResized, !self.expandsToFit else {
+                    return
+                }
+
+                let deadline = deadlineOverride ?? .milliseconds(spec.deadlineMilliseconds)
+                let deadlineAt = ContinuousClock.now.advanced(by: deadline)
+                self.modelPlacementTask = Task { @MainActor [weak self] in
+                    let candidateSet = await Task.detached(priority: .userInitiated) {
+                        PlacementCandidateGenerator.candidates(
+                            original: placement.original,
+                            map: placement.map,
+                            region: placement.region,
+                            screenFrame: screenFrame,
+                            visibleFrame: visibleFrame,
+                            avoidedWindow: avoided,
+                            protectedRect: protectedRect
+                        )
+                    }.value
+                    guard let self,
+                          !Task.isCancelled,
+                          ContinuousClock.now <= deadlineAt,
+                          self.placementID == id,
+                          !self.hasTypedInInvocation else { return }
+                    guard let bundle = await Task.detached(priority: .userInitiated, operation: {
+                        PlacementOverlayRenderer.render(screenshot: image, candidateSet: candidateSet)
+                    }).value else { return }
+                    guard !Task.isCancelled,
+                          ContinuousClock.now <= deadlineAt,
+                          self.placementID == id,
+                          !self.hasTypedInInvocation else { return }
+
+                    let output = await Self.scoreWithinDeadline(
+                        scorer: scorer,
+                        bundle: bundle,
+                        spec: spec,
+                        deadlineAt: deadlineAt
+                    )
+                    guard !Task.isCancelled,
+                          ContinuousClock.now <= deadlineAt,
+                          self.placementID == id,
+                          !self.hasTypedInInvocation,
+                          self.preferences.placeInBlankSpace,
+                          self.preferences.placementSelection == selection,
+                          self.isVisible, !self.isDragging, !self.hasUserResized, !self.expandsToFit,
+                          let currentScreen = self.panel?.screen,
+                          DisplayResolver.displayID(for: currentScreen) == displayID,
+                          currentScreen.frame == screenFrame,
+                          currentScreen.visibleFrame == visibleFrame,
+                          let panel = self.panel else {
+                        self.modelPlacementTask = nil
+                        return
+                    }
+                    self.modelPlacementTask = nil
+                    guard let output else { return }
+                    let decision = PlacementDecisionResolver.resolve(bundle: bundle, output: output)
+                    self.lastPlacementDecision = decision
+                    guard !decision.usedFallback,
+                          !PlacementCandidateGenerator.rectsCoincide(decision.selectedRect, placement.original, tolerance: 1.0) else {
+                        self.originalOutline.hide()
+                        return
+                    }
+                    self.stopFrameAnimation()
+                    self.blankPlacement = BlankPlacement(
+                        map: placement.map,
+                        region: placement.region,
+                        base: decision.selectedRect,
+                        original: placement.original
+                    )
+                    self.applyLayout()
+                    if self.preferences.showOriginalPlacementOutline {
+                        let outlineTarget = self.animationTarget ?? panel.frame
+                        self.originalOutline.show(
+                            originalRect: placement.original,
+                            chosenRect: decision.selectedRect,
+                            on: currentScreen,
+                            popup: panel
+                        )
+                        if PlacementCandidateGenerator.rectsCoincide(placement.original, outlineTarget, tolerance: 1.0) {
+                            self.originalOutline.hide()
+                        }
+                    } else {
+                        self.originalOutline.hide()
+                    }
+                }
             } catch {
                 // Placement is optional. Permission/capture failures must not interrupt chat.
                 guard let self, self.placementID == id else { return }
@@ -173,10 +318,64 @@ final class PanelController: NSObject, NSWindowDelegate {
         }
     }
 
+    private nonisolated static func scoreWithinDeadline(
+        scorer: any PlacementScoring,
+        bundle: PlacementPromptBundle,
+        spec: PlacementModelSpec,
+        deadlineAt: ContinuousClock.Instant
+    ) async -> PlacementScoreOutput? {
+        let remaining = ContinuousClock.now.duration(to: deadlineAt)
+        guard remaining > .zero else { return nil }
+
+        final class OnceResume<T: Sendable>: @unchecked Sendable {
+            private let lock = NSLock()
+            private var continuation: CheckedContinuation<T, Never>?
+
+            init(_ continuation: CheckedContinuation<T, Never>) {
+                self.continuation = continuation
+            }
+
+            func resume(returning value: T) {
+                let cont: CheckedContinuation<T, Never>? = lock.withLock {
+                    defer { continuation = nil }
+                    return continuation
+                }
+                cont?.resume(returning: value)
+            }
+        }
+
+        // Do not use withTaskGroup here because a task group waits for synchronous, non-cancellable
+        // model inference to exit even after cancelAll(). Racing unstructured tasks returns at the
+        // deadline immediately and drops any late result.
+        return await withCheckedContinuation { continuation in
+            let gate = OnceResume(continuation)
+            let scoreTask = Task {
+                let result = try? await scorer.score(bundle: bundle, spec: spec)
+                gate.resume(returning: result)
+            }
+            let timeoutTask = Task {
+                try? await Task.sleep(for: remaining)
+                scoreTask.cancel()
+                gate.resume(returning: nil)
+            }
+            // Cancel the timer if scoring finishes first.
+            Task {
+                _ = await scoreTask.value
+                timeoutTask.cancel()
+            }
+        }
+    }
+
+    private func cancelModelPlacement() {
+        modelPlacementTask?.cancel()
+        modelPlacementTask = nil
+    }
+
     private func cancelPlacement() {
         placementID = UUID()
         placementTask?.cancel()
         placementTask = nil
+        cancelModelPlacement()
     }
 
     /// Measurements coalesce while streaming. An active transition always finishes before
@@ -315,6 +514,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         dodgedFrame = nil
         cancelPlacement()
         blankPlacement = nil
+        originalOutline.hide()
         endDrag(restoreLayout: false)
         stopFrameAnimation()
         hasUserResized = true
@@ -326,6 +526,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         if let activeScreen = panel?.screen, activeScreen != screen {
             cancelPlacement()
             blankPlacement = nil
+            originalOutline.hide()
         }
         screen = panel?.screen ?? screen
     }
@@ -336,6 +537,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         expandsToFit = false
         cancelPlacement()
         blankPlacement = nil
+        originalOutline.hide()
         stopFrameAnimation()
         isDragging = true
         currentSnap = nil
@@ -377,6 +579,15 @@ final class PanelController: NSObject, NSWindowDelegate {
         if !preferences.placeInBlankSpace {
             cancelPlacement()
             blankPlacement = nil
+            originalOutline.hide()
+        }
+        if preferences.placementSelection != lastPlacementSelection {
+            lastPlacementSelection = preferences.placementSelection
+            cancelPlacement()
+            originalOutline.hide()
+        }
+        if preferences.placementSelection == .original || !preferences.showOriginalPlacementOutline {
+            originalOutline.hide()
         }
         if !preferences.snapToDefaultPosition {
             currentSnap = nil
@@ -415,6 +626,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         guard result.frame != current else { return result.overlap == 0 }
         cancelPlacement()
         blankPlacement = nil
+        originalOutline.hide()
         expandsToFit = false
         stopFrameAnimation()
         dodgedFrame = result.frame.integral
@@ -512,6 +724,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         }
         panel.onEscape = { [weak self] in self?.onDismiss?() }
         panel.onPromptFocus = { [weak self] in self?.earlyTyping.promptDidFocus() }
+        panel.onUserTyping = { [weak self] in self?.notifyUserTyping() }
         panel.onBeginDrag = { [weak self] in self?.beginDrag() }
         panel.onDragFrame = { [weak self] frame, cursor in self?.drag(to: frame, cursor: cursor) }
         panel.onEndDrag = { [weak self] in self?.endDrag() }

@@ -14,14 +14,34 @@ final class KKPanel: NSPanel {
     var onExpandShortcut: ((NSEvent) -> Bool)?
     /// Called when the question field becomes first responder.
     var onPromptFocus: (() -> Void)?
+    /// Called on the first user typing input for the current popup invocation.
+    var onUserTyping: (() -> Void)?
 
     override func sendEvent(_ event: NSEvent) {
         if event.type == .keyDown, onExpandShortcut?(event) == true { return }
-        if event.type == .keyDown, event.keyCode == 53,
-           !event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty {
-            return
+        if event.type == .keyDown, event.keyCode == 53 {
+            guard event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty else {
+                return
+            }
+            if attachedSheet == nil, shouldHandleEscapeDirectly() {
+                cancelOperation(nil)
+                return
+            }
         }
         super.sendEvent(event)
+    }
+
+    private func shouldHandleEscapeDirectly() -> Bool {
+        if let view = firstResponder as? NSView, view is WidgetWebView || view.enclosingWidgetWebView != nil {
+            return false
+        }
+        if let input = firstResponder as? NSTextInputClient, input.hasMarkedText() {
+            return false
+        }
+        if let text = firstResponder as? PromptTextView, text.onCancel != nil {
+            return false
+        }
+        return true
     }
 
     var onEscape: (() -> Void)?
@@ -75,6 +95,15 @@ private extension NSView {
         var view = superview
         while let current = view {
             if let web = current as? WKWebView { return web }
+            view = current.superview
+        }
+        return nil
+    }
+
+    var enclosingWidgetWebView: WidgetWebView? {
+        var view = superview
+        while let current = view {
+            if let web = current as? WidgetWebView { return web }
             view = current.superview
         }
         return nil

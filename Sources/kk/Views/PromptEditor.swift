@@ -194,6 +194,7 @@ final class PromptTextView: NSTextView {
 
     override func didChangeText() {
         super.didChangeText()
+        if let panel = window as? KKPanel, panel.promptEditor === self { panel.onUserTyping?() }
         onTextLayoutChange?()
     }
 
@@ -208,6 +209,13 @@ final class PromptTextView: NSTextView {
     override func keyDown(with event: NSEvent) {
         keyModifiers = event.modifierFlags
         defer { keyModifiers = nil }
+        if let panel = window as? KKPanel, panel.promptEditor === self,
+           event.keyCode != 53,
+           event.keyCode != 36,
+           event.keyCode != 76,
+           (EarlyTypingBuffer.typedText(event) != nil || event.keyCode == 51) {
+            panel.onUserTyping?()
+        }
         super.keyDown(with: event)
     }
 

@@ -123,6 +123,12 @@ final class Preferences: ObservableObject {
     @Published var placeInBlankSpace: Bool {
         didSet { defaults.set(placeInBlankSpace, forKey: "placeInBlankSpace") }
     }
+    @Published var placementSelection: PlacementSelection {
+        didSet { defaults.set(placementSelection.rawValue, forKey: "placementSelection") }
+    }
+    @Published var showOriginalPlacementOutline: Bool {
+        didSet { defaults.set(showOriginalPlacementOutline, forKey: "showOriginalPlacementOutline") }
+    }
 
     @Published var annotationsEnabled: Bool {
         didSet { defaults.set(annotationsEnabled, forKey: "annotationsEnabled") }
@@ -206,6 +212,8 @@ final class Preferences: ObservableObject {
     }
     /// Sends the proposed marks back to the model once, drawn on the capture, to check placement.
     @Published var verifyScreenAnnotations: Bool { didSet { defaults.set(verifyScreenAnnotations, forKey: "verifyScreenAnnotations") } }
+    /// Experimental: when screen marks go stale, hovering underlines or the mark card overlays the original capture with marks.
+    @Published var showStaleMarksOnOriginalScreenshot: Bool { didSet { defaults.set(showStaleMarksOnOriginalScreenshot, forKey: "showStaleMarksOnOriginalScreenshot") } }
     /// Bring keyboard focus back to the popup when an answer finishes streaming.
     @Published var focusOnAnswerComplete: Bool { didSet { defaults.set(focusOnAnswerComplete, forKey: "focusOnAnswerComplete") } }
     var attachmentOptions: AttachmentLoader.Options { AttachmentLoader.Options(pdfPageImageLimit: pdfPageImageLimit) }
@@ -243,6 +251,7 @@ final class Preferences: ObservableObject {
         generativeUIEnabled = defaults.bool(forKey: "generativeUIEnabled")
         screenAnnotationsEnabled = defaults.bool(forKey: "screenAnnotationsEnabled")
         verifyScreenAnnotations = defaults.object(forKey: "verifyScreenAnnotations") as? Bool ?? true
+        showStaleMarksOnOriginalScreenshot = defaults.bool(forKey: "showStaleMarksOnOriginalScreenshot")
         screenMarkColor = ScreenMarkColor(rawValue: defaults.string(forKey: "screenMarkColor") ?? "") ?? .red
         let textScale = defaults.object(forKey: "screenMarkTextScale") as? Double ?? 1
         screenMarkTextScale = min(ScreenMarkStyle.textScales.upperBound, max(ScreenMarkStyle.textScales.lowerBound, textScale))
@@ -305,6 +314,8 @@ final class Preferences: ObservableObject {
         popupOpeningPosition = PopupOpeningPosition(rawValue: defaults.string(forKey: Keys.popupOpeningPosition) ?? "") ?? .defaultPosition
         snapToDefaultPosition = defaults.object(forKey: Keys.snapToDefaultPosition) as? Bool ?? true
         placeInBlankSpace = defaults.bool(forKey: "placeInBlankSpace")
+        placementSelection = PlacementSelection(rawValue: defaults.string(forKey: "placementSelection") ?? "") ?? .original
+        showOriginalPlacementOutline = defaults.bool(forKey: "showOriginalPlacementOutline")
     }
 
     /// Restores General and Advanced settings. Inference settings and shortcuts are unchanged.
@@ -326,6 +337,8 @@ final class Preferences: ObservableObject {
         showThinking = false
         popupOpeningPosition = .defaultPosition
         placeInBlankSpace = false
+        placementSelection = .original
+        showOriginalPlacementOutline = false
     }
 
     func resetAdvanced() {
@@ -351,6 +364,7 @@ final class Preferences: ObservableObject {
         generativeUIEnabled = false
         screenAnnotationsEnabled = false
         verifyScreenAnnotations = true
+        showStaleMarksOnOriginalScreenshot = false
         screenMarkColor = .red
         screenMarkTextScale = 1
         screenMarkLineWidth = 3

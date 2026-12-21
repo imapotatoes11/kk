@@ -20,6 +20,8 @@ final class EarlyTypingBuffer {
 
     /// Whether keys can be kept as typed; replaceable for tests.
     var typingIsBufferable: () -> Bool = EarlyTypingBuffer.usesKeyboardLayout
+    /// Notified when a printable or delete keystroke is captured before prompt focus.
+    var onUserTyping: (() -> Void)?
 
     var isActive: Bool { monitor != nil }
 
@@ -72,10 +74,12 @@ final class EarlyTypingBuffer {
         if event.keyCode == UInt16(kVK_Delete), Self.plainModifiers(event) {
             guard !text.isEmpty else { return event }
             text.removeLast()
+            onUserTyping?()
             return nil
         }
         guard let typed = Self.typedText(event) else { return event }
         text += typed
+        onUserTyping?()
         return nil
     }
 

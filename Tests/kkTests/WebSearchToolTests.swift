@@ -100,6 +100,31 @@ final class WebSearchToolTests: XCTestCase {
         XCTAssertEqual(WebMockProtocol.recordedRequests.count, 1)
     }
 
+    func testDuckDuckGoFallsBackToGETWhenPOSTReturns400() async throws {
+        let session = makeMockSession()
+        defer { session.invalidateAndCancel() }
+        let service = WebSearchService(session: session)
+
+        WebMockProtocol.handler = { req in
+            guard req.url?.host?.contains("duckduckgo.com") == true else { return (404, [:], "") }
+            if req.httpMethod == "POST" {
+                return (400, ["Content-Type": "text/plain"], "Bad Request")
+            }
+            let html = """
+            <div class="result results_links web-result"><div class="links_main result__body">
+              <h2 class="result__title"><a rel="nofollow" class="result__a" href="https://example.com/get-ok">GET Fallback Worked</a></h2>
+              <a class="result__snippet" href="https://example.com/get-ok">Returned via GET.</a>
+            </div></div>
+            """
+            return (200, ["Content-Type": "text/html; charset=utf-8"], html)
+        }
+
+        let response = try await service.search(query: "ddg post 400 test", maxResults: 3)
+        XCTAssertEqual(response.engine, "DuckDuckGo")
+        XCTAssertEqual(response.results.first?.url, "https://example.com/get-ok")
+        XCTAssertEqual(WebMockProtocol.recordedRequests.map(\.httpMethod), ["POST", "GET"])
+    }
+
     func testSearchFallsBackToReferenceAPIsWhenDuckDuckGoThrottlesAndOpensCircuit() async throws {
         let session = makeMockSession()
         defer { session.invalidateAndCancel() }

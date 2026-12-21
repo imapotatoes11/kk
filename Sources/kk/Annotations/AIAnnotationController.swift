@@ -10,7 +10,9 @@ final class AIAnnotationController {
     private weak var panelController: PanelController?
     private let placementCapture: @Sendable (CGDirectDisplayID?) async throws -> CGImage
     private var overlays: [(panel: NSPanel, view: AIAnnotationOverlayView)] = []
+    private var staleOverlays: [(panel: NSPanel, view: AIAnnotationStaleOverlayView)] = []
     private var connectorOverlays: [(screen: NSScreen, panel: NSPanel, view: AIAnnotationConnectorOverlayView)] = []
+    private var activeStaleMessageID: UUID?
     private var displayedMarks: [(mark: AIAnnotation, displayFrame: CGRect)] = []
     private(set) var activeConnectorArrows: [AIAnnotationConnectorArrow] = []
     private var footprints: [CGRect] = []
@@ -24,7 +26,9 @@ final class AIAnnotationController {
     private(set) var shownMessageID: UUID?
 
     var isVisible: Bool { !overlays.isEmpty }
+    var isStaleOverlayVisible: Bool { !staleOverlays.isEmpty }
     var overlayPanels: [NSPanel] { overlays.map(\.panel) }
+    var staleOverlayPanels: [NSPanel] { staleOverlays.map(\.panel) }
     var connectorPanels: [NSPanel] { connectorOverlays.map(\.panel) }
 
     init(store: AIAnnotationStore, panelController: PanelController?,
@@ -37,10 +41,16 @@ final class AIAnnotationController {
         store.onPeek = { [weak self] in self?.peek(for: .seconds(2.5)) }
         store.onHighlight = { [weak self] ids in self?.overlays.forEach { $0.view.highlighted = ids } }
         store.onLinkHover = { [weak self] hover in self?.updateConnector(for: hover) }
+        store.onStalePreviewChange = { [weak self] in self?.updateStaleOverlays() }
         store.$markStyle.dropFirst().removeDuplicates().receive(on: RunLoop.main).sink { [weak self] _ in
             // Redraw with the new color, text size, or line weight.
-            guard let self, let id = self.shownMessageID else { return }
-            self.show(id)
+            guard let self else { return }
+            if let id = self.shownMessageID {
+                self.show(id)
+            }
+            if self.activeStaleMessageID != nil {
+                self.updateStaleOverlays()
+            }
         }.store(in: &styleSubscription)
     }
 
@@ -69,11 +79,17 @@ final class AIAnnotationController {
         let orphaned = entry.marks.contains { $0.display >= entry.displays.count }
         guard !overlays.isEmpty else {
             store.markHidden()
+            if !entry.displays.isEmpty {
+                store.markStale(messageID)
+            }
             store.notice = entry.displays.isEmpty
                 ? "These marks can't be placed on your screen. Use Preview to see them on the capture."
-                : "Your display arrangement changed since the capture. Use Preview to see the marks."
+                : (store.showStaleMarksOnOriginalScreenshot
+                    ? "Your display arrangement changed since the capture. Hover the marks or underlined text to view them on the original screenshot."
+                    : "Your display arrangement changed since the capture. Use Preview to see the marks.")
             return
         }
+        store.clearStale(messageID)
         shownMessageID = messageID
         panelController?.screenMarksActive = true
         orderOverlays()
@@ -81,7 +97,12 @@ final class AIAnnotationController {
         let clear = panelController?.dodge(avoiding: footprints) ?? true
         store.occluded = !clear
         store.markVisible(messageID)
-        if missing || orphaned { store.notice = "Some marks belong to a display that changed since the capture. Use Preview to see them." }
+        if missing || orphaned {
+            store.markStale(messageID)
+            store.notice = store.showStaleMarksOnOriginalScreenshot
+                ? "Some marks belong to a display that changed since the capture. Hover the marks or underlined text to view them on the original screenshot."
+                : "Some marks belong to a display that changed since the capture. Use Preview to see them."
+        }
         observe()
         checkStaleness(entry)
     }
@@ -121,6 +142,14 @@ final class AIAnnotationController {
     func orderOverlays() {
         guard !suspended else { return }
         let drawing = panelController?.annotationLayerActive == true
+        for overlay in staleOverlays {
+            overlay.panel.level = drawing ? NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1) : .floating
+            if let panel = panelController?.panel, panel.isVisible {
+                overlay.panel.order(.below, relativeTo: panel.windowNumber)
+            } else {
+                overlay.panel.orderFrontRegardless()
+            }
+        }
         for overlay in overlays {
             overlay.panel.level = drawing ? NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1) : .floating
             if let panel = panelController?.panel, panel.isVisible {
@@ -137,9 +166,13 @@ final class AIAnnotationController {
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
                 guard let self, self.isVisible else { return }
+                let staleID = self.shownMessageID
                 // Moved or resized displays would put the marks in the wrong places.
                 self.removeOverlays()
-                self.store.notice = "Your display settings changed, so the marks were removed. Use Preview to see them on the capture."
+                if let staleID { self.store.markStale(staleID) }
+                self.store.notice = self.store.showStaleMarksOnOriginalScreenshot
+                    ? "Your display settings changed, so the marks were removed. Hover the marks or underlined text to view them on the original screenshot."
+                    : "Your display settings changed, so the marks were removed. Use Preview to see them on the capture."
             }.store(in: &subscriptions)
         if let panel = panelController?.panel {
             NotificationCenter.default.publisher(for: NSWindow.didMoveNotification, object: panel)
@@ -186,7 +219,10 @@ final class AIAnnotationController {
                 let changed = await Task.detached(priority: .utility) { AIAnnotationStaleness.changed(original: original, current: current, regions: regions) }.value
                 guard let self, !Task.isCancelled, self.shownMessageID == entry.messageID else { return }
                 if changed {
-                    self.store.notice = "Your screen changed since the capture, so some marks may be off. Preview shows them on the capture."
+                    self.store.markStale(entry.messageID)
+                    self.store.notice = self.store.showStaleMarksOnOriginalScreenshot
+                        ? "Your screen changed since the capture. Hover the marks or underlined text to view them on the original screenshot."
+                        : "Your screen changed since the capture, so some marks may be off. Preview shows them on the capture."
                     return
                 }
             }
@@ -211,15 +247,117 @@ final class AIAnnotationController {
     func suspend() {
         suspended = true
         overlays.forEach { $0.panel.orderOut(nil) }
+        removeStaleOverlays()
         removeConnectorOverlays()
     }
 
     func resume() {
         suspended = false
         orderOverlays()
+        updateStaleOverlays()
         if let hover = store.hoveredLink {
             updateConnector(for: hover)
         }
+    }
+
+    /// Best-effort display match for stale screenshot overlays when display geometry may have changed.
+    static func fallbackScreen(for display: CapturedDisplay, in screens: [NSScreen] = NSScreen.screens) -> NSScreen? {
+        if let exact = screen(matching: display, in: screens) { return exact }
+        if let id = display.displayID, let sameID = screens.first(where: { DisplayResolver.displayID(for: $0) == id }) {
+            return sameID
+        }
+        return NSScreen.main ?? screens.first
+    }
+
+    private func updateStaleOverlays() {
+        guard !suspended,
+              let preview = store.activeStalePreview,
+              let entry = store.entries[preview.messageID],
+              !entry.images.isEmpty else {
+            removeStaleOverlays()
+            return
+        }
+        if activeStaleMessageID == preview.messageID, !staleOverlays.isEmpty {
+            for overlay in staleOverlays {
+                overlay.view.highlighted = preview.highlighted
+                overlay.view.markStyle = store.markStyle
+            }
+            orderStaleOverlays()
+            return
+        }
+        removeStaleOverlays()
+        let colored = store.displayMarks(entry)
+        let displays: [(index: Int, display: CapturedDisplay)] = entry.displays.isEmpty
+            ? []
+            : entry.displays.enumerated().map { ($0.offset, $0.element) }
+        let items: [(screen: NSScreen, image: CGImage, marks: [AIAnnotation])]
+        if displays.isEmpty {
+            guard let screen = NSScreen.main ?? NSScreen.screens.first,
+                  let image = ImageProcessor.cgImage(from: entry.images[0]) else { return }
+            items = [(screen, image, colored)]
+        } else {
+            items = displays.compactMap { pair in
+                guard pair.index < entry.images.count else { return nil }
+                let marks = colored.filter { $0.display == pair.index }
+                guard !marks.isEmpty,
+                      let screen = Self.fallbackScreen(for: pair.display),
+                      let image = ImageProcessor.cgImage(from: entry.images[pair.index]) else { return nil }
+                return (screen, image, marks)
+            }
+        }
+        guard !items.isEmpty else { return }
+        activeStaleMessageID = preview.messageID
+        for item in items {
+            let panel = NSPanel(contentRect: item.screen.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            panel.isOpaque = false
+            panel.backgroundColor = .clear
+            panel.hasShadow = false
+            panel.ignoresMouseEvents = true
+            panel.hidesOnDeactivate = false
+            panel.isReleasedWhenClosed = false
+            panel.sharingType = .none
+            panel.level = .floating
+            panel.collectionBehavior = [.fullScreenAuxiliary, .ignoresCycle, .stationary]
+            panel.setAccessibilityElement(false)
+            let view = AIAnnotationStaleOverlayView(image: item.image, marks: item.marks, markStyle: store.markStyle)
+            view.frame = CGRect(origin: .zero, size: item.screen.frame.size)
+            view.autoresizingMask = [.width, .height]
+            view.highlighted = preview.highlighted
+            panel.contentView = view
+            panel.setFrame(item.screen.frame, display: false)
+            let animate = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            panel.alphaValue = animate ? 0 : 1
+            staleOverlays.append((panel, view))
+            if animate {
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = 0.14
+                    panel.animator().alphaValue = 1
+                }
+            }
+        }
+        orderStaleOverlays()
+    }
+
+    private func orderStaleOverlays() {
+        let drawing = panelController?.annotationLayerActive == true
+        let level = drawing ? NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1) : .floating
+        for overlay in staleOverlays {
+            overlay.panel.level = level
+            if let panel = panelController?.panel, panel.isVisible {
+                overlay.panel.order(.below, relativeTo: panel.windowNumber)
+            } else {
+                overlay.panel.orderFrontRegardless()
+            }
+        }
+    }
+
+    private func removeStaleOverlays() {
+        for overlay in staleOverlays {
+            overlay.panel.orderOut(nil)
+            overlay.panel.close()
+        }
+        staleOverlays = []
+        activeStaleMessageID = nil
     }
 
     private func updateConnector(for hover: AIAnnotationStore.LinkHover?) {
@@ -314,6 +452,7 @@ final class AIAnnotationController {
     }
 
     private func removeOverlays() {
+        removeStaleOverlays()
         removeConnectorOverlays()
         for overlay in overlays { overlay.panel.orderOut(nil); overlay.panel.close() }
         let wasVisible = !overlays.isEmpty
@@ -355,6 +494,48 @@ final class AIAnnotationOverlayView: NSView {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
         context.clear(dirtyRect)
         AIAnnotationRenderer.draw(marks, in: context, size: bounds.size, style: .init(scale: 1, highlighted: highlighted, markStyle: markStyle))
+    }
+}
+
+/// Overlays the original captured screenshot together with its annotations when hovering stale marks.
+final class AIAnnotationStaleOverlayView: NSView {
+    let image: CGImage
+    let marks: [AIAnnotation]
+    var markStyle: ScreenMarkStyle { didSet { if oldValue != markStyle { needsDisplay = true } } }
+    var highlighted: Set<String> = [] { didSet { if oldValue != highlighted { needsDisplay = true } } }
+
+    init(image: CGImage, marks: [AIAnnotation], markStyle: ScreenMarkStyle = ScreenMarkStyle()) {
+        self.image = image
+        self.marks = marks
+        self.markStyle = markStyle
+        super.init(frame: .zero)
+        setAccessibilityElement(false)
+    }
+
+    required init?(coder: NSCoder) { nil }
+    override var isOpaque: Bool { false }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let context = NSGraphicsContext.current?.cgContext else { return }
+        context.setFillColor(CGColor(gray: 0, alpha: 0.92))
+        context.fill(bounds)
+
+        let imageSize = CGSize(width: max(1, image.width), height: max(1, image.height))
+        let scale = min(bounds.width / imageSize.width, bounds.height / imageSize.height)
+        let fittedSize = CGSize(width: imageSize.width * scale, height: imageSize.height * scale)
+        let drawRect = CGRect(
+            x: (bounds.width - fittedSize.width) / 2,
+            y: (bounds.height - fittedSize.height) / 2,
+            width: fittedSize.width,
+            height: fittedSize.height
+        )
+
+        context.draw(image, in: drawRect)
+        context.saveGState()
+        context.translateBy(x: drawRect.minX, y: drawRect.minY)
+        AIAnnotationRenderer.draw(marks, in: context, size: drawRect.size, style: .init(scale: 1, highlighted: highlighted, markStyle: markStyle))
+        context.restoreGState()
     }
 }
 

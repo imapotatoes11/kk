@@ -29,6 +29,7 @@ final class AppState: ObservableObject {
     let apiClient: OpenAICompatibleClient
     let chat: ChatController
     let panelController: PanelController
+    let placementModels: PlacementModelManager
     let copyFeedback: CopyFeedbackController
     let annotations: AnnotationController
     /// The model's marks on screen (experimental).
@@ -90,7 +91,13 @@ final class AppState: ObservableObject {
         let captureService = configuredCapture
         self.captureService = captureService
         self.apiClient = apiClient
-        panelController = PanelController(preferences: preferences, placementCapture: { try await captureService.capturePlacementImage(displayID: $0) })
+        let placementModels = PlacementModelManager(preferences: preferences)
+        self.placementModels = placementModels
+        panelController = PanelController(
+            preferences: preferences,
+            placementCapture: { try await captureService.capturePlacementImage(displayID: $0) },
+            placementScorer: placementModels.engine
+        )
         copyFeedback = CopyFeedbackController(clipboard: clipboard, preferences: preferences)
         annotations = AnnotationController(preferences: preferences, captureService: captureService)
         chat = ChatController(
@@ -207,6 +214,8 @@ final class AppState: ObservableObject {
                 self?.togglePanel()
             }
         }
+        // Only warm a previously selected model that is already downloaded offline; never auto-download.
+        placementModels.warmSelectedModelIfReady()
     }
 
     deinit {

@@ -813,6 +813,105 @@ final class ScreenMarkStyleTests: XCTestCase {
         XCTAssertEqual(chat.screenAnnotations.markStyle, ScreenMarkStyle(color: .purple, textScale: 2, lineWidth: 5))
         prefs.resetAdvanced()
         XCTAssertEqual(chat.screenAnnotations.markStyle, ScreenMarkStyle())
+        XCTAssertFalse(prefs.showStaleMarksOnOriginalScreenshot)
+    }
+
+    @MainActor
+    func testStaleOverlayPreferenceAndHoverGating() throws {
+        let suite = UserDefaults(suiteName: UUID().uuidString)!
+        let prefs = Preferences(defaults: suite)
+        XCTAssertFalse(prefs.showStaleMarksOnOriginalScreenshot, "Off by default")
+        prefs.showStaleMarksOnOriginalScreenshot = true
+        XCTAssertTrue(Preferences(defaults: suite).showStaleMarksOnOriginalScreenshot, "Persists")
+
+        let chat = ChatController(preferences: prefs, keychain: TestKeychain(), captureService: ScreenCaptureService(permissionCheck: { false }), apiClient: OpenAICompatibleClient())
+        let store = chat.screenAnnotations
+        XCTAssertTrue(store.showStaleMarksOnOriginalScreenshot)
+
+        let controller = AIAnnotationController(store: store, panelController: nil)
+        let msgID = UUID()
+        let context = CGContext(data: nil, width: 200, height: 150, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        context.setFillColor(CGColor(red: 0.2, green: 0.4, blue: 0.8, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: 200, height: 150))
+        let imgData = try ImageProcessor.jpegData(from: context.makeImage()!)
+        let mark = AIAnnotation(id: "m1", display: 0, shape: .box(CGRect(x: 100, y: 100, width: 200, height: 200)), color: .red, label: "Save")
+        let display = CapturedDisplay(displayID: nil, frame: CGRect(x: 0, y: 0, width: 200, height: 150), name: "Test")
+        store.register(.init(messageID: msgID, marks: [mark], displays: [display], images: [imgData], phase: .ready(.verified), codes: []))
+
+        // Not stale yet: hovering card does not show stale screenshot overlay.
+        store.setCardHover(msgID, hovering: true)
+        XCTAssertFalse(controller.isStaleOverlayVisible)
+        store.setCardHover(msgID, hovering: false)
+
+        // Once stale with toggle on, hovering card shows overlay with all marks.
+        store.markStale(msgID)
+        store.setCardHover(msgID, hovering: true)
+        XCTAssertTrue(controller.isStaleOverlayVisible)
+        XCTAssertEqual(store.activeStalePreview?.messageID, msgID)
+        XCTAssertEqual(store.activeStalePreview?.highlighted, [])
+        let stalePanel = try XCTUnwrap(controller.staleOverlayPanels.first)
+        XCTAssertTrue(stalePanel.ignoresMouseEvents)
+        XCTAssertEqual(stalePanel.sharingType, NSWindow.SharingType.none)
+
+        // Exiting card clears overlay.
+        store.setCardHover(msgID, hovering: false)
+        XCTAssertFalse(controller.isStaleOverlayVisible)
+
+        // Hovering inline underline on stale message overlays original screenshot highlighting that mark.
+        store.setLinkHover(.init(messageID: msgID, linkKey: "k1", markIDs: ["m1"], sourceRect: CGRect(x: 10, y: 10, width: 40, height: 14)))
+        XCTAssertTrue(controller.isStaleOverlayVisible)
+        XCTAssertEqual(store.activeStalePreview?.highlighted, ["m1"])
+        XCTAssertTrue(store.isHighlighted("m1"))
+
+        // Turning off the setting hides the overlay immediately.
+        prefs.showStaleMarksOnOriginalScreenshot = false
+        XCTAssertFalse(controller.isStaleOverlayVisible)
+        XCTAssertNil(store.activeStalePreview)
+        store.clearLinkHover(linkKey: "k1")
+
+        // Turning it back on and hovering a chip highlights that mark on the stale screenshot.
+        prefs.showStaleMarksOnOriginalScreenshot = true
+        store.highlight("m1", messageID: msgID)
+        XCTAssertTrue(controller.isStaleOverlayVisible)
+        XCTAssertEqual(store.activeStalePreview?.highlighted, ["m1"])
+
+        // Hiding while hovering a stale card must NOT recreate the stale screenshot overlay.
+        store.setCardHover(msgID, hovering: true)
+        store.hide()
+        XCTAssertFalse(controller.isStaleOverlayVisible, "hide() must clear card hover rather than recreating the stale overlay")
+        XCTAssertNil(store.hoveredCardMessageID)
+
+        // Reset clears stale state and overlays.
+        store.reset()
+        XCTAssertFalse(controller.isStaleOverlayVisible)
+        XCTAssertFalse(store.isStale(msgID))
+        prefs.resetAdvanced()
+        XCTAssertFalse(prefs.showStaleMarksOnOriginalScreenshot)
+    }
+
+    @MainActor
+    func testOrphanedMarksAreMarkedStaleWhenOtherMarksDisplay() throws {
+        let suite = UserDefaults(suiteName: UUID().uuidString)!
+        let prefs = Preferences(defaults: suite)
+        prefs.showStaleMarksOnOriginalScreenshot = true
+        let store = AIAnnotationStore()
+        store.showStaleMarksOnOriginalScreenshot = true
+        let controller = AIAnnotationController(store: store, panelController: nil)
+        let screen = try XCTUnwrap(NSScreen.main)
+        let display = CapturedDisplay(screen: screen)
+        let msgID = UUID()
+        let context = CGContext(data: nil, width: 100, height: 80, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        context.setFillColor(CGColor(gray: 0.5, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: 100, height: 80))
+        let imgData = try ImageProcessor.jpegData(from: context.makeImage()!)
+        let visibleMark = AIAnnotation(id: "v1", display: 0, shape: .point(CGPoint(x: 500, y: 500)), color: .red)
+        let orphanMark = AIAnnotation(id: "o1", display: 2, shape: .point(CGPoint(x: 200, y: 200)), color: .blue)
+        store.register(.init(messageID: msgID, marks: [visibleMark, orphanMark], displays: [display], images: [imgData], phase: .ready(.verified), codes: []))
+
+        controller.show(msgID)
+        defer { controller.hide() }
+        XCTAssertTrue(controller.isVisible)
+        XCTAssertTrue(store.isStale(msgID), "Orphaned marks should mark the entry stale even when other marks display")
     }
 }
 

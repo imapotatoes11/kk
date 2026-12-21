@@ -89,16 +89,25 @@ struct APIToolCall: Codable, Equatable, Sendable {
     let id: String
     let type: String
     let function: FunctionCall
+    /// Provider extension metadata echoed back verbatim on subsequent turns (e.g. Gemini's
+    /// `extra_content.google.thought_signature`, required to avoid HTTP 400 INVALID_ARGUMENT).
+    var extraContent: JSONValue? = nil
+
+    private enum CodingKeys: String, CodingKey {
+        case id, type, function
+        case extraContent = "extra_content"
+    }
 
     struct FunctionCall: Codable, Equatable, Sendable {
         let name: String
         let arguments: String
     }
 
-    init(id: String, type: String = "function", name: String, arguments: String) {
+    init(id: String, type: String = "function", name: String, arguments: String, extraContent: JSONValue? = nil) {
         self.id = id
         self.type = type
         self.function = FunctionCall(name: name, arguments: arguments)
+        self.extraContent = extraContent
     }
 }
 
@@ -108,9 +117,11 @@ struct APIToolCallDelta: Decodable, Equatable, Sendable {
     let type: String?
     let name: String?
     let arguments: String?
+    let extraContent: JSONValue?
 
     private enum CodingKeys: String, CodingKey {
         case index, id, type, function
+        case extraContent = "extra_content"
     }
 
     private struct FunctionDelta: Decodable {
@@ -118,12 +129,13 @@ struct APIToolCallDelta: Decodable, Equatable, Sendable {
         let arguments: String?
     }
 
-    init(index: Int, id: String? = nil, type: String? = nil, name: String? = nil, arguments: String? = nil) {
+    init(index: Int, id: String? = nil, type: String? = nil, name: String? = nil, arguments: String? = nil, extraContent: JSONValue? = nil) {
         self.index = index
         self.id = id
         self.type = type
         self.name = name
         self.arguments = arguments
+        self.extraContent = extraContent
     }
 
     init(from decoder: Decoder) throws {
@@ -134,6 +146,7 @@ struct APIToolCallDelta: Decodable, Equatable, Sendable {
         let function = try? container.decodeIfPresent(FunctionDelta.self, forKey: .function)
         name = function?.name
         arguments = function?.arguments
+        extraContent = try? container.decodeIfPresent(JSONValue.self, forKey: .extraContent)
     }
 }
 
@@ -285,34 +298,79 @@ struct AssistantDelta: Decodable {
     }
 }
 
-/// Accumulates streamed tool-call fragments by index into complete tool calls.
+/// Accumulates streamed tool-call fragments into complete tool calls.
+/// Handles providers (such as Gemini's OpenAI-compatible SSE endpoint) that omit or reuse
+/// `index: 0` across parallel tool calls, or repeat the full function `name` on follow-up chunks.
 struct ToolCallAccumulator: Sendable {
     private struct Partial {
         var id: String = ""
         var type: String = "function"
         var name: String = ""
         var arguments: String = ""
+        var extraContent: JSONValue? = nil
     }
 
-    private var partials: [Int: Partial] = [:]
+    private var entries: [Partial] = []
+    private var slotByIndex: [Int: Int] = [:]
 
     mutating func append(_ delta: APIToolCallDelta) {
-        var entry = partials[delta.index] ?? Partial()
+        let slot: Int
+        if let existingSlot = slotByIndex[delta.index] {
+            let existing = entries[existingSlot]
+            let hasSameID = delta.id.map { !$0.isEmpty && !existing.id.isEmpty && $0 == existing.id } ?? false
+            let hasDifferentID = delta.id.map { !$0.isEmpty && !existing.id.isEmpty && $0 != existing.id } ?? false
+            // Only treat a repeated name after complete JSON arguments as a new call when the delta
+            // is NOT explicitly tied to the same call ID and carries arguments for a new call (so a
+            // final metadata-only chunk attaching `extra_content` / `thought_signature` stays on the call).
+            let startsAnotherCallAfterCompleteArgs = !hasSameID
+                && delta.name.map { !$0.isEmpty } == true
+                && delta.arguments.map { !$0.isEmpty } == true
+                && !existing.name.isEmpty
+                && Self.isCompleteJSONObject(existing.arguments)
+            if hasDifferentID || startsAnotherCallAfterCompleteArgs {
+                slot = entries.count
+                entries.append(Partial())
+                slotByIndex[delta.index] = slot
+            } else {
+                slot = existingSlot
+            }
+        } else {
+            slot = entries.count
+            entries.append(Partial())
+            slotByIndex[delta.index] = slot
+        }
+
+        var entry = entries[slot]
         if let id = delta.id, !id.isEmpty { entry.id = id }
         if let type = delta.type, !type.isEmpty { entry.type = type }
-        if let name = delta.name, !name.isEmpty { entry.name += name }
+        if let name = delta.name, !name.isEmpty {
+            // Avoid doubling when a provider repeats the complete function name instead of streaming fragments.
+            if entry.name != name {
+                entry.name += name
+            }
+        }
         if let arguments = delta.arguments { entry.arguments += arguments }
-        partials[delta.index] = entry
+        if let extraContent = delta.extraContent { entry.extraContent = extraContent }
+        entries[slot] = entry
     }
 
-    var isEmpty: Bool { partials.isEmpty }
+    var isEmpty: Bool { entries.isEmpty }
 
     func build() -> [APIToolCall] {
-        partials.keys.sorted().compactMap { index in
-            guard let entry = partials[index], !entry.name.isEmpty else { return nil }
-            let callID = entry.id.isEmpty ? "call_\(index)_\(UUID().uuidString.prefix(8))" : entry.id
-            return APIToolCall(id: callID, type: entry.type, name: entry.name, arguments: entry.arguments)
+        entries.enumerated().compactMap { offset, entry in
+            guard !entry.name.isEmpty else { return nil }
+            let callID = entry.id.isEmpty ? "call_\(offset)_\(UUID().uuidString.prefix(8))" : entry.id
+            return APIToolCall(id: callID, type: entry.type, name: entry.name, arguments: entry.arguments, extraContent: entry.extraContent)
         }
+    }
+
+    private static func isCompleteJSONObject(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("{"), trimmed.hasSuffix("}"),
+              let data = trimmed.data(using: .utf8) else {
+            return false
+        }
+        return (try? JSONSerialization.jsonObject(with: data)) is [String: Any]
     }
 }
 

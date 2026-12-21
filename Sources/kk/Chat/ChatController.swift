@@ -129,8 +129,12 @@ final class ChatController: ObservableObject {
             .map { ScreenMarkStyle(color: $0, textScale: CGFloat($1), lineWidth: CGFloat($2)) }
             .removeDuplicates()
             .sink { [weak self] style in self?.screenAnnotations.markStyle = style }
+        staleOverlaySubscription = preferences.$showStaleMarksOnOriginalScreenshot
+            .removeDuplicates()
+            .sink { [weak self] enabled in self?.screenAnnotations.showStaleMarksOnOriginalScreenshot = enabled }
     }
     private var markStyleSubscription: AnyCancellable?
+    private var staleOverlaySubscription: AnyCancellable?
 
     func reset() {
         cancelRevision()
