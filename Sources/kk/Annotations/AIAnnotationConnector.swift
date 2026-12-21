@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import QuartzCore
 
 /// A curved arrow linking a hovered text snippet inside kk to a screen annotation.
 /// Coordinates are in global AppKit screen space (points, bottom-left origin).
@@ -167,7 +168,143 @@ enum AIAnnotationConnectorGeometry {
     }
 }
 
+enum AIAnnotationConnectorAnimation {
+    static let drawDuration: CFTimeInterval = 0.34
+    static var drawTimingFunction: CAMediaTimingFunction {
+        CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.3, 1.0)
+    }
+    static let arrowStagger: CFTimeInterval = 0.035
+    static let maxStaggerIndex = 4
+    static let headDelay: CFTimeInterval = 0.15
+    static let headFadeDuration: CFTimeInterval = 0.11
+    static let dotFadeDuration: CFTimeInterval = 0.10
+    static let shaftFadeDuration: CFTimeInterval = 0.06
+    static let headSpringMass: CGFloat = 0.7
+    static let headSpringStiffness: CGFloat = 440
+    static let headSpringDamping: CGFloat = 26
+    static let headSpringInitialVelocity: CGFloat = 2.0
+    static let dotSpringMass: CGFloat = 0.65
+    static let dotSpringStiffness: CGFloat = 520
+    static let dotSpringDamping: CGFloat = 28
+    static let dotSpringInitialVelocity: CGFloat = 1.5
+
+    static func staggerDelay(for index: Int) -> CFTimeInterval {
+        arrowStagger * Double(min(max(0, index), maxStaggerIndex))
+    }
+
+    static func makeHeadScaleAnimation(beginTime: CFTimeInterval) -> CASpringAnimation {
+        let animation = CASpringAnimation(keyPath: "transform.scale")
+        animation.fromValue = 0.35
+        animation.toValue = 1.0
+        animation.mass = headSpringMass
+        animation.stiffness = headSpringStiffness
+        animation.damping = headSpringDamping
+        animation.initialVelocity = headSpringInitialVelocity
+        animation.beginTime = beginTime
+        animation.fillMode = .backwards
+        animation.duration = animation.settlingDuration
+        return animation
+    }
+
+    static func makeDotScaleAnimation(beginTime: CFTimeInterval) -> CASpringAnimation {
+        let animation = CASpringAnimation(keyPath: "transform.scale")
+        animation.fromValue = 0.35
+        animation.toValue = 1.0
+        animation.mass = dotSpringMass
+        animation.stiffness = dotSpringStiffness
+        animation.damping = dotSpringDamping
+        animation.initialVelocity = dotSpringInitialVelocity
+        animation.beginTime = beginTime
+        animation.fillMode = .backwards
+        animation.duration = animation.settlingDuration
+        return animation
+    }
+
+    static func makeStrokeDrawAnimation(beginTime: CFTimeInterval) -> CABasicAnimation {
+        let animation = CABasicAnimation(keyPath: "strokeEnd")
+        animation.fromValue = 0.0
+        animation.toValue = 1.0
+        animation.duration = drawDuration
+        animation.timingFunction = drawTimingFunction
+        animation.beginTime = beginTime
+        animation.fillMode = .backwards
+        return animation
+    }
+
+    static func makeFadeInAnimation(beginTime: CFTimeInterval, duration: CFTimeInterval) -> CABasicAnimation {
+        let animation = CABasicAnimation(keyPath: "opacity")
+        animation.fromValue = 0.0
+        animation.toValue = 1.0
+        animation.duration = duration
+        animation.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        animation.beginTime = beginTime
+        animation.fillMode = .backwards
+        return animation
+    }
+}
+
 enum AIAnnotationConnectorRenderer {
+    struct PathGeometry {
+        let start: CGPoint
+        let shaftEnd: CGPoint
+        let end: CGPoint
+        let strokeWidth: CGFloat
+        let dotRadius: CGFloat
+        let shaft: CGPath
+        /// Arrowhead path in view coordinates.
+        let head: CGPath
+        /// Arrowhead path translated so `shaftEnd` is at `(0, 0)`, suitable for scaling around `shaftEnd`.
+        let localHead: CGPath
+    }
+
+    static func geometry(
+        for arrow: AIAnnotationConnectorArrow,
+        origin: CGPoint,
+        lineWidth: CGFloat = 2.75
+    ) -> PathGeometry {
+        let strokeWidth = min(4.0, max(2.25, lineWidth))
+        let headLength = max(12, strokeWidth * 4.5)
+
+        let start = CGPoint(x: arrow.start.x - origin.x, y: arrow.start.y - origin.y)
+        let c1 = CGPoint(x: arrow.control1.x - origin.x, y: arrow.control1.y - origin.y)
+        let c2 = CGPoint(x: arrow.control2.x - origin.x, y: arrow.control2.y - origin.y)
+        let end = CGPoint(x: arrow.end.x - origin.x, y: arrow.end.y - origin.y)
+
+        let angle = atan2(end.y - c2.y, end.x - c2.x)
+        // Pull the curve endpoint back slightly so the rounded shaft meets the arrowhead cleanly.
+        let shaftEnd = CGPoint(x: end.x - cos(angle) * headLength * 0.65, y: end.y - sin(angle) * headLength * 0.65)
+
+        let shaft = CGMutablePath()
+        shaft.move(to: start)
+        shaft.addCurve(to: shaftEnd, control1: c1, control2: c2)
+
+        let wing1 = CGPoint(x: end.x - headLength * cos(angle - .pi / 7), y: end.y - headLength * sin(angle - .pi / 7))
+        let wing2 = CGPoint(x: end.x - headLength * cos(angle + .pi / 7), y: end.y - headLength * sin(angle + .pi / 7))
+
+        let head = CGMutablePath()
+        head.move(to: end)
+        head.addLine(to: wing1)
+        head.addLine(to: wing2)
+        head.closeSubpath()
+
+        let localHead = CGMutablePath()
+        localHead.move(to: CGPoint(x: end.x - shaftEnd.x, y: end.y - shaftEnd.y))
+        localHead.addLine(to: CGPoint(x: wing1.x - shaftEnd.x, y: wing1.y - shaftEnd.y))
+        localHead.addLine(to: CGPoint(x: wing2.x - shaftEnd.x, y: wing2.y - shaftEnd.y))
+        localHead.closeSubpath()
+
+        return PathGeometry(
+            start: start,
+            shaftEnd: shaftEnd,
+            end: end,
+            strokeWidth: strokeWidth,
+            dotRadius: 3.5,
+            shaft: shaft,
+            head: head,
+            localHead: localHead
+        )
+    }
+
     static func draw(
         _ arrows: [AIAnnotationConnectorArrow],
         in context: CGContext,
@@ -180,46 +317,24 @@ enum AIAnnotationConnectorRenderer {
         context.setLineCap(.round)
         context.setLineJoin(.round)
 
-        let strokeWidth = min(4.0, max(2.25, lineWidth))
-        let headLength = max(12, strokeWidth * 4.5)
-
         for arrow in arrows {
-            let start = CGPoint(x: arrow.start.x - origin.x, y: arrow.start.y - origin.y)
-            let c1 = CGPoint(x: arrow.control1.x - origin.x, y: arrow.control1.y - origin.y)
-            let c2 = CGPoint(x: arrow.control2.x - origin.x, y: arrow.control2.y - origin.y)
-            let end = CGPoint(x: arrow.end.x - origin.x, y: arrow.end.y - origin.y)
-
-            let angle = atan2(end.y - c2.y, end.x - c2.x)
-            // Pull the curve endpoint back slightly so the rounded shaft meets the arrowhead cleanly.
-            let shaftEnd = CGPoint(x: end.x - cos(angle) * headLength * 0.65, y: end.y - sin(angle) * headLength * 0.65)
-
-            let shaft = CGMutablePath()
-            shaft.move(to: start)
-            shaft.addCurve(to: shaftEnd, control1: c1, control2: c2)
-
-            let head = CGMutablePath()
-            head.move(to: end)
-            head.addLine(to: CGPoint(x: end.x - headLength * cos(angle - .pi / 7), y: end.y - headLength * sin(angle - .pi / 7)))
-            head.addLine(to: CGPoint(x: end.x - headLength * cos(angle + .pi / 7), y: end.y - headLength * sin(angle + .pi / 7)))
-            head.closeSubpath()
-
+            let geom = geometry(for: arrow, origin: origin, lineWidth: lineWidth)
             let color = arrow.color.cgColor
-            let dotRadius: CGFloat = 3.5
-            let dotRect = CGRect(x: start.x - dotRadius, y: start.y - dotRadius, width: dotRadius * 2, height: dotRadius * 2)
+            let dotRect = CGRect(x: geom.start.x - geom.dotRadius, y: geom.start.y - geom.dotRadius, width: geom.dotRadius * 2, height: geom.dotRadius * 2)
 
             // Soft outer casing for contrast over both kk's window and any desktop background.
             context.saveGState()
             context.setShadow(offset: CGSize(width: 0, height: -1), blur: 3, color: CGColor(gray: 0, alpha: 0.28))
-            context.addPath(shaft)
+            context.addPath(geom.shaft)
             context.setStrokeColor(CGColor(gray: 0, alpha: 0.42))
-            context.setLineWidth(strokeWidth + 2.5)
+            context.setLineWidth(geom.strokeWidth + 2.5)
             context.strokePath()
             context.restoreGState()
 
             // Colored curve shaft.
-            context.addPath(shaft)
+            context.addPath(geom.shaft)
             context.setStrokeColor(color)
-            context.setLineWidth(strokeWidth)
+            context.setLineWidth(geom.strokeWidth)
             context.strokePath()
 
             // Origin dot at the hovered text snippet edge.
@@ -231,11 +346,11 @@ enum AIAnnotationConnectorRenderer {
             context.fillPath()
 
             // Arrowhead casing + fill.
-            context.addPath(head)
+            context.addPath(geom.head)
             context.setStrokeColor(CGColor(gray: 0, alpha: 0.42))
             context.setLineWidth(2.5)
             context.strokePath()
-            context.addPath(head)
+            context.addPath(geom.head)
             context.setFillColor(color)
             context.fillPath()
         }
@@ -244,17 +359,192 @@ enum AIAnnotationConnectorRenderer {
 
 final class AIAnnotationConnectorOverlayView: NSView {
     var arrows: [AIAnnotationConnectorArrow] = [] {
-        didSet { if oldValue != arrows { needsDisplay = true } }
+        didSet {
+            if !isBatchUpdating && oldValue != arrows {
+                rebuildArrowLayers(animated: false)
+            }
+        }
     }
-    var screenOrigin: CGPoint = .zero
-    var lineWidth: CGFloat = 2.75
+    var screenOrigin: CGPoint = .zero {
+        didSet {
+            if !isBatchUpdating && oldValue != screenOrigin && !arrows.isEmpty {
+                rebuildArrowLayers(animated: false)
+            }
+        }
+    }
+    var lineWidth: CGFloat = 2.75 {
+        didSet {
+            if !isBatchUpdating && oldValue != lineWidth && !arrows.isEmpty {
+                rebuildArrowLayers(animated: false)
+            }
+        }
+    }
+
+    private var isBatchUpdating = false
+    private(set) var arrowLayers: [CALayer] = []
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.masksToBounds = false
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        wantsLayer = true
+        layer?.masksToBounds = false
+    }
 
     override var isOpaque: Bool { false }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-    override func draw(_ dirtyRect: NSRect) {
-        guard let context = NSGraphicsContext.current?.cgContext else { return }
-        context.clear(dirtyRect)
-        AIAnnotationConnectorRenderer.draw(arrows, in: context, origin: screenOrigin, lineWidth: lineWidth)
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updateContentsScale()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        updateContentsScale()
+    }
+
+    func setArrows(_ newArrows: [AIAnnotationConnectorArrow], origin: CGPoint, lineWidth newLineWidth: CGFloat, animated: Bool) {
+        let changed = arrows != newArrows || screenOrigin != origin || lineWidth != newLineWidth
+        guard changed || animated else { return }
+        isBatchUpdating = true
+        arrows = newArrows
+        screenOrigin = origin
+        lineWidth = newLineWidth
+        isBatchUpdating = false
+        rebuildArrowLayers(animated: animated)
+    }
+
+    private func updateContentsScale() {
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        layer?.contentsScale = scale
+        for container in arrowLayers {
+            applyContentsScale(scale, recursivelyTo: container)
+        }
+    }
+
+    private func applyContentsScale(_ scale: CGFloat, recursivelyTo layer: CALayer) {
+        layer.contentsScale = scale
+        if let sublayers = layer.sublayers {
+            for sub in sublayers {
+                applyContentsScale(scale, recursivelyTo: sub)
+            }
+        }
+    }
+
+    private func rebuildArrowLayers(animated: Bool) {
+        wantsLayer = true
+        guard let rootLayer = layer else { return }
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for existing in arrowLayers {
+            existing.removeFromSuperlayer()
+        }
+        arrowLayers.removeAll(keepingCapacity: true)
+
+        let baseTime = rootLayer.convertTime(CACurrentMediaTime(), from: nil)
+        for (index, arrow) in arrows.enumerated() {
+            let geom = AIAnnotationConnectorRenderer.geometry(for: arrow, origin: screenOrigin, lineWidth: lineWidth)
+            let color = arrow.color.cgColor
+
+            let container = CALayer()
+            container.masksToBounds = false
+
+            // 1. Soft outer casing for contrast over both kk's window and any desktop background.
+            let casingLayer = CAShapeLayer()
+            casingLayer.path = geom.shaft
+            casingLayer.fillColor = nil
+            casingLayer.strokeColor = CGColor(gray: 0, alpha: 0.42)
+            casingLayer.lineWidth = geom.strokeWidth + 2.5
+            casingLayer.lineCap = .round
+            casingLayer.lineJoin = .round
+            casingLayer.strokeStart = 0
+            casingLayer.strokeEnd = 1
+            casingLayer.shadowOffset = CGSize(width: 0, height: -1)
+            casingLayer.shadowRadius = 3
+            casingLayer.shadowColor = CGColor(gray: 0, alpha: 1)
+            casingLayer.shadowOpacity = 0.28
+            container.addSublayer(casingLayer)
+
+            // 2. Colored curve shaft.
+            let shaftLayer = CAShapeLayer()
+            shaftLayer.path = geom.shaft
+            shaftLayer.fillColor = nil
+            shaftLayer.strokeColor = color
+            shaftLayer.lineWidth = geom.strokeWidth
+            shaftLayer.lineCap = .round
+            shaftLayer.lineJoin = .round
+            shaftLayer.strokeStart = 0
+            shaftLayer.strokeEnd = 1
+            container.addSublayer(shaftLayer)
+
+            // 3. Origin dot at the hovered text snippet edge.
+            let dotContainer = CALayer()
+            dotContainer.bounds = .zero
+            dotContainer.anchorPoint = .zero
+            dotContainer.position = geom.start
+            dotContainer.masksToBounds = false
+
+            let haloRadius = geom.dotRadius + 1.25
+            let haloLayer = CAShapeLayer()
+            haloLayer.path = CGPath(ellipseIn: CGRect(x: -haloRadius, y: -haloRadius, width: haloRadius * 2, height: haloRadius * 2), transform: nil)
+            haloLayer.fillColor = CGColor(gray: 1, alpha: 0.92)
+            dotContainer.addSublayer(haloLayer)
+
+            let dotLayer = CAShapeLayer()
+            dotLayer.path = CGPath(ellipseIn: CGRect(x: -geom.dotRadius, y: -geom.dotRadius, width: geom.dotRadius * 2, height: geom.dotRadius * 2), transform: nil)
+            dotLayer.fillColor = color
+            dotContainer.addSublayer(dotLayer)
+            container.addSublayer(dotContainer)
+
+            // 4. Arrowhead casing + fill, anchored at shaftEnd so it blooms forward from the drawn stroke.
+            let headLayer = CAShapeLayer()
+            headLayer.bounds = .zero
+            headLayer.anchorPoint = .zero
+            headLayer.position = geom.shaftEnd
+            headLayer.masksToBounds = false
+            headLayer.path = geom.localHead
+            headLayer.fillColor = color
+            headLayer.strokeColor = CGColor(gray: 0, alpha: 0.42)
+            headLayer.lineWidth = 2.5
+            headLayer.lineJoin = .round
+            container.addSublayer(headLayer)
+
+            applyContentsScale(scale, recursivelyTo: container)
+            rootLayer.addSublayer(container)
+            arrowLayers.append(container)
+
+            if animated {
+                let startTime = baseTime + AIAnnotationConnectorAnimation.staggerDelay(for: index)
+
+                let casingDraw = AIAnnotationConnectorAnimation.makeStrokeDrawAnimation(beginTime: startTime)
+                let casingFade = AIAnnotationConnectorAnimation.makeFadeInAnimation(beginTime: startTime, duration: AIAnnotationConnectorAnimation.shaftFadeDuration)
+                casingLayer.add(casingDraw, forKey: "drawStroke")
+                casingLayer.add(casingFade, forKey: "fadeIn")
+
+                let shaftDraw = AIAnnotationConnectorAnimation.makeStrokeDrawAnimation(beginTime: startTime)
+                let shaftFade = AIAnnotationConnectorAnimation.makeFadeInAnimation(beginTime: startTime, duration: AIAnnotationConnectorAnimation.shaftFadeDuration)
+                shaftLayer.add(shaftDraw, forKey: "drawStroke")
+                shaftLayer.add(shaftFade, forKey: "fadeIn")
+
+                let dotScale = AIAnnotationConnectorAnimation.makeDotScaleAnimation(beginTime: startTime)
+                let dotFade = AIAnnotationConnectorAnimation.makeFadeInAnimation(beginTime: startTime, duration: AIAnnotationConnectorAnimation.dotFadeDuration)
+                dotContainer.add(dotScale, forKey: "scaleIn")
+                dotContainer.add(dotFade, forKey: "fadeIn")
+
+                let headBegin = startTime + AIAnnotationConnectorAnimation.headDelay
+                let headScale = AIAnnotationConnectorAnimation.makeHeadScaleAnimation(beginTime: headBegin)
+                let headFade = AIAnnotationConnectorAnimation.makeFadeInAnimation(beginTime: headBegin, duration: AIAnnotationConnectorAnimation.headFadeDuration)
+                headLayer.add(headScale, forKey: "scaleIn")
+                headLayer.add(headFade, forKey: "fadeIn")
+            }
+        }
+        CATransaction.commit()
     }
 }

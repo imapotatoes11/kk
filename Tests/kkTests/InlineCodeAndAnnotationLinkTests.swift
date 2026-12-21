@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 import SwiftUI
 import XCTest
 @testable import kk
@@ -114,6 +115,83 @@ final class InlineCodeAndAnnotationLinkTests: XCTestCase {
         store.clearLinkHover(linkKey: "b")
         XCTAssertNil(store.hoveredLink)
         XCTAssertTrue(store.highlightedIDs.isEmpty)
+    }
+
+    @MainActor
+    func testConnectorOverlayAnimatesStrokeDrawFromSourceToTarget() throws {
+        let arrow1 = AIAnnotationConnectorArrow(
+            markID: "1",
+            start: CGPoint(x: 120, y: 300),
+            control1: CGPoint(x: 220, y: 320),
+            control2: CGPoint(x: 340, y: 280),
+            end: CGPoint(x: 420, y: 240),
+            color: AIAnnotationColoring.RGB(.red)
+        )
+        let arrow2 = AIAnnotationConnectorArrow(
+            markID: "2",
+            start: CGPoint(x: 120, y: 300),
+            control1: CGPoint(x: 240, y: 360),
+            control2: CGPoint(x: 380, y: 420),
+            end: CGPoint(x: 500, y: 460),
+            color: AIAnnotationColoring.RGB(.blue)
+        )
+
+        let view = AIAnnotationConnectorOverlayView(frame: CGRect(x: 0, y: 0, width: 800, height: 600))
+        view.setArrows([arrow1, arrow2], origin: .zero, lineWidth: 2.75, animated: true)
+
+        XCTAssertEqual(view.arrowLayers.count, 2, "Creates one layer container per connector arrow")
+        for (index, container) in view.arrowLayers.enumerated() {
+            let sublayers = try XCTUnwrap(container.sublayers)
+            XCTAssertEqual(sublayers.count, 4, "Each arrow has casing, shaft, origin dot, and arrowhead layers")
+            let casing = try XCTUnwrap(sublayers[0] as? CAShapeLayer)
+            let shaft = try XCTUnwrap(sublayers[1] as? CAShapeLayer)
+            let dot = sublayers[2]
+            let head = try XCTUnwrap(sublayers[3] as? CAShapeLayer)
+
+            let casingDraw = try XCTUnwrap(casing.animation(forKey: "drawStroke") as? CABasicAnimation)
+            let shaftDraw = try XCTUnwrap(shaft.animation(forKey: "drawStroke") as? CABasicAnimation)
+            XCTAssertEqual(casingDraw.keyPath, "strokeEnd")
+            XCTAssertEqual(shaftDraw.keyPath, "strokeEnd")
+            XCTAssertEqual(casingDraw.fromValue as? Double, 0.0)
+            XCTAssertEqual(casingDraw.toValue as? Double, 1.0)
+            XCTAssertEqual(shaftDraw.fromValue as? Double, 0.0)
+            XCTAssertEqual(shaftDraw.toValue as? Double, 1.0)
+            XCTAssertNotNil(shaftDraw.timingFunction)
+            XCTAssertEqual(shaft.strokeEnd, 1.0, "Model value rests at fully drawn stroke")
+
+            let dotScale = try XCTUnwrap(dot.animation(forKey: "scaleIn") as? CASpringAnimation)
+            XCTAssertEqual(dotScale.keyPath, "transform.scale")
+            XCTAssertEqual(dotScale.toValue as? Double, 1.0)
+
+            let headScale = try XCTUnwrap(head.animation(forKey: "scaleIn") as? CASpringAnimation)
+            XCTAssertEqual(headScale.keyPath, "transform.scale")
+            XCTAssertEqual(headScale.fillMode, .backwards)
+            XCTAssertGreaterThan(headScale.beginTime, shaftDraw.beginTime, "Arrowhead blooms as the shaft approaches the target")
+
+            if index == 1 {
+                let firstShaft = try XCTUnwrap(view.arrowLayers[0].sublayers?[1].animation(forKey: "drawStroke") as? CABasicAnimation)
+                XCTAssertGreaterThan(shaftDraw.beginTime, firstShaft.beginTime, "Additional arrows stagger gently")
+            }
+        }
+
+        // Static updates attach no draw animations.
+        let arrow3 = AIAnnotationConnectorArrow(
+            markID: "3",
+            start: CGPoint(x: 100, y: 100),
+            control1: CGPoint(x: 160, y: 120),
+            control2: CGPoint(x: 220, y: 160),
+            end: CGPoint(x: 280, y: 180),
+            color: AIAnnotationColoring.RGB(.green)
+        )
+        view.setArrows([arrow3], origin: .zero, lineWidth: 2.75, animated: false)
+        XCTAssertEqual(view.arrowLayers.count, 1)
+        XCTAssertNil(view.arrowLayers[0].sublayers?[1].animation(forKey: "drawStroke"))
+
+        // Geometry starts at the source point so strokeEnd 0->1 draws from hovered area to target.
+        let geom = AIAnnotationConnectorRenderer.geometry(for: arrow1, origin: .zero, lineWidth: 2.75)
+        XCTAssertEqual(geom.shaft.currentPoint.x, geom.shaftEnd.x, accuracy: 0.5)
+        XCTAssertEqual(geom.shaft.currentPoint.y, geom.shaftEnd.y, accuracy: 0.5)
+        XCTAssertEqual(geom.shaft.boundingBoxOfPath.contains(geom.start), true)
     }
 
     @MainActor

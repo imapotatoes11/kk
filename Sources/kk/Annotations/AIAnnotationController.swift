@@ -394,14 +394,14 @@ final class AIAnnotationController {
         let lineWidth = store.markStyle.lineWidth
 
         // Reuse existing connector panels for matching screens to keep hover redraws instant.
+        let animate = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         var nextOverlays: [(screen: NSScreen, panel: NSPanel, view: AIAnnotationConnectorOverlayView)] = []
         for screen in screens {
             if let existing = connectorOverlays.first(where: { $0.screen == screen }) {
+                let arrowsChanged = existing.view.arrows != arrows
                 existing.panel.level = connectorLevel
                 existing.panel.setFrame(screen.frame, display: false)
-                existing.view.screenOrigin = screen.frame.origin
-                existing.view.lineWidth = lineWidth
-                existing.view.arrows = arrows
+                existing.view.setArrows(arrows, origin: screen.frame.origin, lineWidth: lineWidth, animated: animate && arrowsChanged)
                 existing.panel.orderFrontRegardless()
                 nextOverlays.append(existing)
             } else {
@@ -417,20 +417,11 @@ final class AIAnnotationController {
                 panel.setAccessibilityElement(false)
                 let view = AIAnnotationConnectorOverlayView(frame: CGRect(origin: .zero, size: screen.frame.size))
                 view.autoresizingMask = [.width, .height]
-                view.screenOrigin = screen.frame.origin
-                view.lineWidth = lineWidth
-                view.arrows = arrows
                 panel.contentView = view
                 panel.setFrame(screen.frame, display: false)
-                let animate = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-                panel.alphaValue = animate ? 0 : 1
+                panel.alphaValue = 1
                 panel.orderFrontRegardless()
-                if animate {
-                    NSAnimationContext.runAnimationGroup { context in
-                        context.duration = 0.12
-                        panel.animator().alphaValue = 1
-                    }
-                }
+                view.setArrows(arrows, origin: screen.frame.origin, lineWidth: lineWidth, animated: animate)
                 nextOverlays.append((screen, panel, view))
             }
         }
