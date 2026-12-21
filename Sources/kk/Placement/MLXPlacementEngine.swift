@@ -96,7 +96,6 @@ actor MLXPlacementEngine: PlacementScoring {
 
     func loadModel(_ spec: PlacementModelSpec, from directory: URL) async throws {
         if loaded?.spec.id == spec.id { return }
-        if loadingSpecID == spec.id { return }
 
         loadGeneration &+= 1
         let generation = loadGeneration

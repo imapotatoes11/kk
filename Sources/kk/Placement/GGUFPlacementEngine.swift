@@ -48,7 +48,6 @@ actor GGUFPlacementEngine: PlacementScoring {
     }()
 
     private var loaded: LoadedModel?
-    private var loadingSpecID: String?
 
     func isModelLoaded(_ spec: PlacementModelSpec) async -> Bool {
         loaded?.spec.id == spec.id
@@ -60,9 +59,6 @@ actor GGUFPlacementEngine: PlacementScoring {
 
     func loadModel(_ spec: PlacementModelSpec, from directory: URL) async throws {
         if loaded?.spec.id == spec.id { return }
-        if loadingSpecID == spec.id { return }
-        loadingSpecID = spec.id
-        defer { loadingSpecID = nil }
 
         // Release any previously loaded GGUF model before loading the new one.
         loaded = nil

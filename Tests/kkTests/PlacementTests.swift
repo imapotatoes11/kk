@@ -726,6 +726,197 @@ final class PlacementTests: XCTestCase {
     }
 
     @MainActor
+    func testPlacementOutcomesCancellationAndSameSpecReloadGuard() async throws {
+        _ = NSApplication.shared
+        let baseDir = FileManager.default.temporaryDirectory.appendingPathComponent("kk-outcomes-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: baseDir) }
+        try markReady(.jevVision08B, in: baseDir)
+
+        let bitmap = try makeTestImage(busyLeft: true)
+        let screen = try XCTUnwrap(NSScreen.main)
+
+        // 1. Cold model records heuristicOnly("cold").
+        do {
+            let prefs = Preferences(defaults: UserDefaults(suiteName: UUID().uuidString)!)
+            prefs.placeInBlankSpace = true
+            prefs.placementSelection = .jevVision08B
+            let scorer = FakePlacementScorer()
+            let controller = PanelController(
+                preferences: prefs,
+                placementCapture: { _ in bitmap },
+                placementScorer: scorer,
+                placementStorageDirectory: baseDir
+            )
+            controller.show(rootView: AnyView(Color.clear), on: screen)
+            defer { controller.hide() }
+            try await waitUntil { controller.lastPlacementOutcome == .heuristicOnly(reason: "cold") }
+        }
+
+        // 2. Scorer error is recorded as failed instead of silently swallowed.
+        do {
+            let prefs = Preferences(defaults: UserDefaults(suiteName: UUID().uuidString)!)
+            prefs.placeInBlankSpace = true
+            prefs.placementSelection = .jevVision08B
+            let scorer = FakePlacementScorer()
+            await scorer.setLoaded(PlacementModelSpec.jevVision08B.id, loaded: true)
+            await scorer.setHandler { _, _ in
+                throw NSError(domain: "PlacementTest", code: 7, userInfo: [NSLocalizedDescriptionKey: "score boom"])
+            }
+            let controller = PanelController(
+                preferences: prefs,
+                placementCapture: { _ in bitmap },
+                placementScorer: scorer,
+                placementStorageDirectory: baseDir,
+                placementDeadlineOverride: .milliseconds(500)
+            )
+            controller.show(rootView: AnyView(Color.clear), on: screen)
+            defer { controller.hide() }
+            try await waitUntil {
+                if case .failed(let reason, _) = controller.lastPlacementOutcome { return reason == "score boom" }
+                return false
+            }
+            XCTAssertNil(controller.lastPlacementDecision)
+        }
+
+        // 3. Deadline expiry records timedOut.
+        do {
+            let prefs = Preferences(defaults: UserDefaults(suiteName: UUID().uuidString)!)
+            prefs.placeInBlankSpace = true
+            prefs.placementSelection = .jevVision08B
+            let scorer = FakePlacementScorer()
+            await scorer.setLoaded(PlacementModelSpec.jevVision08B.id, loaded: true)
+            await scorer.setHandler { bundle, _ in
+                try await Task.sleep(for: .milliseconds(400))
+                var logits = Dictionary(uniqueKeysWithValues: bundle.labels.map { ($0, Float(1.0)) })
+                logits[bundle.labels[1]] = 20.0
+                return .init(labels: bundle.labels, logitsByLabel: logits, answerMass: 0.99, latencyMs: 400, tokenCount: 200)
+            }
+            let controller = PanelController(
+                preferences: prefs,
+                placementCapture: { _ in bitmap },
+                placementScorer: scorer,
+                placementStorageDirectory: baseDir,
+                placementDeadlineOverride: .milliseconds(100)
+            )
+            controller.show(rootView: AnyView(Color.clear), on: screen)
+            defer { controller.hide() }
+            try await waitUntil {
+                if case .timedOut(let budgetMs, _) = controller.lastPlacementOutcome { return budgetMs == 100 }
+                return false
+            }
+        }
+
+        // 4. Typing during score forwards cancellation to scorer.score(...) and records typed_during_score.
+        do {
+            actor CancelProbe {
+                var started = false
+                var sawCancel = false
+                func markStarted() { started = true }
+                func markCancelled() { sawCancel = true }
+                func didStart() -> Bool { started }
+                func didCancel() -> Bool { sawCancel }
+            }
+            let probe = CancelProbe()
+            let prefs = Preferences(defaults: UserDefaults(suiteName: UUID().uuidString)!)
+            prefs.placeInBlankSpace = true
+            prefs.placementSelection = .jevVision08B
+            let scorer = FakePlacementScorer()
+            await scorer.setLoaded(PlacementModelSpec.jevVision08B.id, loaded: true)
+            await scorer.setHandler { _, _ in
+                await probe.markStarted()
+                do {
+                    try await Task.sleep(for: .seconds(2))
+                } catch {
+                    await probe.markCancelled()
+                    throw error
+                }
+                throw CancellationError()
+            }
+            let controller = PanelController(
+                preferences: prefs,
+                placementCapture: { _ in bitmap },
+                placementScorer: scorer,
+                placementStorageDirectory: baseDir,
+                placementDeadlineOverride: .seconds(3)
+            )
+            controller.show(rootView: AnyView(Color.clear), on: screen)
+            defer { controller.hide() }
+            try await waitUntil { await probe.didStart() }
+            controller.notifyUserTyping()
+            try await waitUntil { await probe.didCancel() }
+            try await waitUntil { controller.lastPlacementOutcome == .heuristicOnly(reason: "typed_during_score") }
+        }
+
+        // 5. Reverting placementSelection to .original mid-capture keeps the heuristic placement alive.
+        do {
+            let prefs = Preferences(defaults: UserDefaults(suiteName: UUID().uuidString)!)
+            prefs.placeInBlankSpace = true
+            prefs.placementSelection = .jevVision08B
+            let scorer = FakePlacementScorer()
+            await scorer.setLoaded(PlacementModelSpec.jevVision08B.id, loaded: true)
+            let controller = PanelController(
+                preferences: prefs,
+                placementCapture: { _ in
+                    try await Task.sleep(for: .milliseconds(120))
+                    return bitmap
+                },
+                placementScorer: scorer,
+                placementStorageDirectory: baseDir
+            )
+            controller.show(rootView: AnyView(Color.clear), on: screen)
+            defer { controller.hide() }
+            try await Task.sleep(for: .milliseconds(30))
+            prefs.placementSelection = .original
+            try await waitUntil { controller.hasBlankPlacement }
+            let calls = await scorer.recordedScoreCalls()
+            XCTAssertEqual(calls, 0)
+        }
+
+        // 6. Re-selecting the same model while it is loading does not cancel or duplicate the load.
+        do {
+            actor GatedLoadScorer: PlacementScoring {
+                var loadCount = 0
+                var cancelCount = 0
+                var loadedID: String?
+                var gate: CheckedContinuation<Void, Never>?
+                func isModelLoaded(_ spec: PlacementModelSpec) async -> Bool { loadedID == spec.id }
+                func loadModel(_ spec: PlacementModelSpec, from directory: URL) async throws {
+                    loadCount += 1
+                    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                        gate = continuation
+                    }
+                    if Task.isCancelled {
+                        cancelCount += 1
+                        throw CancellationError()
+                    }
+                    loadedID = spec.id
+                }
+                func release() { gate?.resume(); gate = nil }
+                func counts() -> (loads: Int, cancels: Int) { (loadCount, cancelCount) }
+                func unloadModel() async { loadedID = nil }
+                func score(bundle: PlacementPromptBundle, spec: PlacementModelSpec) async throws -> PlacementScoreOutput {
+                    throw PlacementEngineError.modelNotLoaded
+                }
+            }
+            let gated = GatedLoadScorer()
+            let prefs = Preferences(defaults: UserDefaults(suiteName: UUID().uuidString)!)
+            let manager = PlacementModelManager(preferences: prefs, storageBaseDirectory: baseDir, engine: gated, downloader: FakeDownloader())
+            manager.select(.jevVision08B)
+            try await waitUntil { await gated.counts().loads == 1 }
+            manager.select(.jevVision08B)
+            try await Task.sleep(for: .milliseconds(40))
+            let beforeRelease = await gated.counts()
+            XCTAssertEqual(beforeRelease.loads, 1)
+            XCTAssertEqual(beforeRelease.cancels, 0)
+            await gated.release()
+            try await waitUntil { manager.loadedModelID == PlacementModelSpec.jevVision08B.id }
+            let afterRelease = await gated.counts()
+            XCTAssertEqual(afterRelease.loads, 1)
+            XCTAssertEqual(afterRelease.cancels, 0)
+        }
+    }
+
+    @MainActor
     private func waitUntil(timeout: Duration = .seconds(3), _ condition: () async -> Bool) async throws {
         let deadline = ContinuousClock.now.advanced(by: timeout)
         while !(await condition()) && ContinuousClock.now < deadline {

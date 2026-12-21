@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import OSLog
 import SwiftUI
 
 @MainActor
@@ -44,6 +45,15 @@ final class PanelController: NSObject, NSWindowDelegate {
     private var modelPlacementTask: Task<Void, Never>?
     private(set) var hasTypedInInvocation = false
     private(set) var lastPlacementDecision: PlacementDecisionResult?
+    enum PlacementOutcome: Equatable, Sendable {
+        case heuristicOnly(reason: String)
+        case moved(winnerLabel: String, margin: Float?, answerMass: Float, latencyMs: Double, totalMs: Double)
+        case keptOriginal(winnerLabel: String, margin: Float?, answerMass: Float, latencyMs: Double, totalMs: Double, fallbackReason: String?)
+        case timedOut(budgetMs: Int, elapsedMs: Double)
+        case failed(reason: String, elapsedMs: Double)
+    }
+    private(set) var lastPlacementOutcome: PlacementOutcome?
+    private static let placementLog = Logger(subsystem: "dev.kw2.kk", category: "placement")
     let earlyTyping = EarlyTypingBuffer()
     private var placementID = UUID()
     private let placementCapture: @Sendable (CGDirectDisplayID?) async throws -> CGImage
@@ -112,6 +122,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         responseStreaming = false
         blankPlacement = nil
         lastPlacementDecision = nil
+        lastPlacementOutcome = nil
         hasTypedInInvocation = false
         originalOutline.hide()
         lastOpeningWidth = preferences.openingWidth
@@ -148,6 +159,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         cancelPlacement()
         blankPlacement = nil
         lastPlacementDecision = nil
+        lastPlacementOutcome = nil
         originalOutline.hide()
         endDrag(restoreLayout: false)
         stopFrameAnimation()
@@ -166,6 +178,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         cancelPlacement()
         originalOutline.hide()
         lastPlacementDecision = nil
+        lastPlacementOutcome = nil
         hasTypedInInvocation = false
         // A size or position the user chose by hand stays put for follow-up questions.
         guard !hasUserResized else { return }
@@ -213,26 +226,41 @@ final class PanelController: NSObject, NSWindowDelegate {
 
                 // Optional local decision-model refinement: never downloads, never blocks cold loads,
                 // runs at most one off-main-thread inference, and applies only before deadline & typing.
-                guard let spec = selection.modelSpec,
-                      let scorer,
-                      !self.hasTypedInInvocation,
-                      self.preferences.placementSelection == selection,
-                      PlacementStorage.isModelReady(spec, baseDirectory: storageDir) else {
+                guard let spec = selection.modelSpec, let scorer else {
+                    return
+                }
+                guard !self.hasTypedInInvocation else {
+                    self.recordPlacementOutcome(.heuristicOnly(reason: "typed_before_model"), modelID: spec.id)
+                    return
+                }
+                guard self.preferences.placementSelection == selection else {
+                    self.recordPlacementOutcome(.heuristicOnly(reason: "selection_changed"), modelID: spec.id)
+                    return
+                }
+                guard PlacementStorage.isModelReady(spec, baseDirectory: storageDir) else {
+                    self.recordPlacementOutcome(.heuristicOnly(reason: "model_not_ready"), modelID: spec.id)
                     return
                 }
                 let isWarm = await scorer.isModelLoaded(spec)
-                guard isWarm,
-                      !Task.isCancelled,
-                      self.placementID == id,
-                      !self.hasTypedInInvocation,
-                      self.preferences.placementSelection == selection,
+                guard !Task.isCancelled, self.placementID == id else { return }
+                guard isWarm else {
+                    self.recordPlacementOutcome(.heuristicOnly(reason: "cold"), modelID: spec.id)
+                    return
+                }
+                guard !self.hasTypedInInvocation else {
+                    self.recordPlacementOutcome(.heuristicOnly(reason: "typed_after_warm_check"), modelID: spec.id)
+                    return
+                }
+                guard self.preferences.placementSelection == selection,
                       self.isVisible, !self.isDragging, !self.hasUserResized, !self.expandsToFit else {
+                    self.recordPlacementOutcome(.heuristicOnly(reason: "panel_state_changed"), modelID: spec.id)
                     return
                 }
 
-                let deadline = deadlineOverride ?? .milliseconds(spec.deadlineMilliseconds)
-                let deadlineAt = ContinuousClock.now.advanced(by: deadline)
+                let budgetDuration = deadlineOverride ?? .milliseconds(spec.deadlineMilliseconds)
+                let budgetMs = Self.roundedMilliseconds(from: budgetDuration)
                 self.modelPlacementTask = Task { @MainActor [weak self] in
+                    let prepStart = ContinuousClock.now
                     let candidateSet = await Task.detached(priority: .userInitiated) {
                         PlacementCandidateGenerator.candidates(
                             original: placement.original,
@@ -244,30 +272,75 @@ final class PanelController: NSObject, NSWindowDelegate {
                             protectedRect: protectedRect
                         )
                     }.value
-                    guard let self,
-                          !Task.isCancelled,
-                          ContinuousClock.now <= deadlineAt,
-                          self.placementID == id,
-                          !self.hasTypedInInvocation else { return }
+                    guard let self, self.placementID == id else { return }
+                    guard !Task.isCancelled else {
+                        self.modelPlacementTask = nil
+                        return
+                    }
+                    guard !self.hasTypedInInvocation else {
+                        self.modelPlacementTask = nil
+                        self.recordPlacementOutcome(.heuristicOnly(reason: "typed_during_candidates"), modelID: spec.id)
+                        return
+                    }
                     guard let bundle = await Task.detached(priority: .userInitiated, operation: {
                         PlacementOverlayRenderer.render(screenshot: image, candidateSet: candidateSet)
-                    }).value else { return }
-                    guard !Task.isCancelled,
-                          ContinuousClock.now <= deadlineAt,
-                          self.placementID == id,
-                          !self.hasTypedInInvocation else { return }
+                    }).value else {
+                        if self.placementID == id {
+                            self.modelPlacementTask = nil
+                            self.recordPlacementOutcome(.heuristicOnly(reason: "overlay_render_failed"), modelID: spec.id)
+                        }
+                        return
+                    }
+                    let prepMs = Self.elapsedMilliseconds(since: prepStart)
+                    guard self.placementID == id else { return }
+                    guard !Task.isCancelled else {
+                        self.modelPlacementTask = nil
+                        return
+                    }
+                    guard !self.hasTypedInInvocation else {
+                        self.modelPlacementTask = nil
+                        self.recordPlacementOutcome(.heuristicOnly(reason: "typed_before_score"), modelID: spec.id)
+                        return
+                    }
 
-                    let output = await Self.scoreWithinDeadline(
+                    // Start the scoring budget after candidate generation and overlay rendering
+                    // so CPU drawing overhead does not eat into the model inference deadline.
+                    let scoreStart = ContinuousClock.now
+                    let deadlineAt = scoreStart.advanced(by: budgetDuration)
+                    let attempt = await Self.scoreWithinDeadline(
                         scorer: scorer,
                         bundle: bundle,
                         spec: spec,
                         deadlineAt: deadlineAt
                     )
-                    guard !Task.isCancelled,
-                          ContinuousClock.now <= deadlineAt,
-                          self.placementID == id,
-                          !self.hasTypedInInvocation,
-                          self.preferences.placeInBlankSpace,
+                    let scoreElapsedMs = Self.elapsedMilliseconds(since: scoreStart)
+                    let totalMs = prepMs + scoreElapsedMs
+                    guard self.placementID == id else { return }
+                    self.modelPlacementTask = nil
+
+                    let output: PlacementScoreOutput
+                    switch attempt {
+                    case .scored(let scored):
+                        output = scored
+                    case .timedOut:
+                        self.recordPlacementOutcome(.timedOut(budgetMs: budgetMs, elapsedMs: totalMs), modelID: spec.id, prepMs: prepMs)
+                        return
+                    case .cancelled:
+                        if self.hasTypedInInvocation {
+                            self.recordPlacementOutcome(.heuristicOnly(reason: "typed_during_score"), modelID: spec.id, prepMs: prepMs)
+                        }
+                        return
+                    case .failed(let message):
+                        self.recordPlacementOutcome(.failed(reason: message, elapsedMs: totalMs), modelID: spec.id, prepMs: prepMs)
+                        return
+                    }
+
+                    guard !Task.isCancelled else { return }
+                    guard !self.hasTypedInInvocation else {
+                        self.recordPlacementOutcome(.heuristicOnly(reason: "typed_after_score"), modelID: spec.id, prepMs: prepMs)
+                        return
+                    }
+                    guard self.preferences.placeInBlankSpace,
                           self.preferences.placementSelection == selection,
                           self.isVisible, !self.isDragging, !self.hasUserResized, !self.expandsToFit,
                           let currentScreen = self.panel?.screen,
@@ -275,18 +348,40 @@ final class PanelController: NSObject, NSWindowDelegate {
                           currentScreen.frame == screenFrame,
                           currentScreen.visibleFrame == visibleFrame,
                           let panel = self.panel else {
-                        self.modelPlacementTask = nil
+                        self.recordPlacementOutcome(.heuristicOnly(reason: "panel_state_changed_after_score"), modelID: spec.id, prepMs: prepMs)
                         return
                     }
-                    self.modelPlacementTask = nil
-                    guard let output else { return }
+
                     let decision = PlacementDecisionResolver.resolve(bundle: bundle, output: output)
                     self.lastPlacementDecision = decision
-                    guard !decision.usedFallback,
-                          !PlacementCandidateGenerator.rectsCoincide(decision.selectedRect, placement.original, tolerance: 1.0) else {
+                    let coincides = PlacementCandidateGenerator.rectsCoincide(decision.selectedRect, placement.original, tolerance: 1.0)
+                    guard !decision.usedFallback, !coincides else {
                         self.originalOutline.hide()
+                        self.recordPlacementOutcome(
+                            .keptOriginal(
+                                winnerLabel: decision.winnerLabel,
+                                margin: decision.logitMarginOverOriginal,
+                                answerMass: decision.answerMass,
+                                latencyMs: decision.latencyMs,
+                                totalMs: totalMs,
+                                fallbackReason: decision.usedFallback ? decision.fallbackReason : "original_selected"
+                            ),
+                            modelID: spec.id,
+                            prepMs: prepMs
+                        )
                         return
                     }
+                    self.recordPlacementOutcome(
+                        .moved(
+                            winnerLabel: decision.winnerLabel,
+                            margin: decision.logitMarginOverOriginal,
+                            answerMass: decision.answerMass,
+                            latencyMs: decision.latencyMs,
+                            totalMs: totalMs
+                        ),
+                        modelID: spec.id,
+                        prepMs: prepMs
+                    )
                     self.stopFrameAnimation()
                     self.blankPlacement = BlankPlacement(
                         map: placement.map,
@@ -314,8 +409,51 @@ final class PanelController: NSObject, NSWindowDelegate {
                 // Placement is optional. Permission/capture failures must not interrupt chat.
                 guard let self, self.placementID == id else { return }
                 self.placementTask = nil
+                if !(error is CancellationError) {
+                    self.recordPlacementOutcome(.heuristicOnly(reason: "capture_failed: \(error.localizedDescription)"), modelID: selection.rawValue)
+                }
             }
         }
+    }
+
+    private func recordPlacementOutcome(_ outcome: PlacementOutcome, modelID: String, prepMs: Double? = nil) {
+        lastPlacementOutcome = outcome
+        let prepPart = prepMs.map { String(format: " prep=%.1fms", $0) } ?? ""
+        switch outcome {
+        case .heuristicOnly(let reason):
+            Self.placementLog.notice("model=\(modelID, privacy: .public) outcome=heuristic reason=\(reason, privacy: .public)\(prepPart, privacy: .public)")
+        case .moved(let winner, let margin, let mass, let latencyMs, let totalMs):
+            let marginText = margin.map { String(format: "%.3f", $0) } ?? "nil"
+            Self.placementLog.notice("model=\(modelID, privacy: .public) outcome=moved winner=\(winner, privacy: .public) margin=\(marginText, privacy: .public) mass=\(mass, format: .fixed(precision: 3)) latency=\(latencyMs, format: .fixed(precision: 1))ms total=\(totalMs, format: .fixed(precision: 1))ms\(prepPart, privacy: .public)")
+        case .keptOriginal(let winner, let margin, let mass, let latencyMs, let totalMs, let fallbackReason):
+            let marginText = margin.map { String(format: "%.3f", $0) } ?? "nil"
+            let reason = fallbackReason ?? "unknown"
+            Self.placementLog.notice("model=\(modelID, privacy: .public) outcome=original reason=\(reason, privacy: .public) winner=\(winner, privacy: .public) margin=\(marginText, privacy: .public) mass=\(mass, format: .fixed(precision: 3)) latency=\(latencyMs, format: .fixed(precision: 1))ms total=\(totalMs, format: .fixed(precision: 1))ms\(prepPart, privacy: .public)")
+        case .timedOut(let budgetMs, let elapsedMs):
+            Self.placementLog.notice("model=\(modelID, privacy: .public) outcome=timeout budget=\(budgetMs)ms elapsed=\(elapsedMs, format: .fixed(precision: 1))ms\(prepPart, privacy: .public)")
+        case .failed(let reason, let elapsedMs):
+            Self.placementLog.notice("model=\(modelID, privacy: .public) outcome=error reason=\(reason, privacy: .public) elapsed=\(elapsedMs, format: .fixed(precision: 1))ms\(prepPart, privacy: .public)")
+        }
+    }
+
+    private nonisolated static func elapsedMilliseconds(since start: ContinuousClock.Instant) -> Double {
+        milliseconds(from: start.duration(to: ContinuousClock.now))
+    }
+
+    private nonisolated static func milliseconds(from duration: Duration) -> Double {
+        let components = duration.components
+        return Double(components.seconds) * 1000.0 + Double(components.attoseconds) / 1e15
+    }
+
+    private nonisolated static func roundedMilliseconds(from duration: Duration) -> Int {
+        Int(milliseconds(from: duration).rounded())
+    }
+
+    private enum ScoreAttemptResult: Sendable {
+        case scored(PlacementScoreOutput)
+        case timedOut
+        case cancelled
+        case failed(String)
     }
 
     private nonisolated static func scoreWithinDeadline(
@@ -323,46 +461,117 @@ final class PanelController: NSObject, NSWindowDelegate {
         bundle: PlacementPromptBundle,
         spec: PlacementModelSpec,
         deadlineAt: ContinuousClock.Instant
-    ) async -> PlacementScoreOutput? {
+    ) async -> ScoreAttemptResult {
+        if Task.isCancelled { return .cancelled }
         let remaining = ContinuousClock.now.duration(to: deadlineAt)
-        guard remaining > .zero else { return nil }
+        guard remaining > .zero else { return .timedOut }
 
-        final class OnceResume<T: Sendable>: @unchecked Sendable {
+        final class ScoreAttemptGate: @unchecked Sendable {
             private let lock = NSLock()
-            private var continuation: CheckedContinuation<T, Never>?
+            private var continuation: CheckedContinuation<ScoreAttemptResult, Never>?
+            private var scoreTask: Task<Void, Never>?
+            private var timeoutTask: Task<Void, Never>?
+            private var cancelled = false
+            private var pendingResult: ScoreAttemptResult?
 
-            init(_ continuation: CheckedContinuation<T, Never>) {
-                self.continuation = continuation
+            func attachContinuation(_ continuation: CheckedContinuation<ScoreAttemptResult, Never>) -> Bool {
+                let immediate: ScoreAttemptResult? = lock.withLock {
+                    if let pendingResult {
+                        self.pendingResult = nil
+                        return pendingResult
+                    }
+                    if cancelled { return .cancelled }
+                    self.continuation = continuation
+                    return nil
+                }
+                if let immediate {
+                    continuation.resume(returning: immediate)
+                    return false
+                }
+                return true
             }
 
-            func resume(returning value: T) {
-                let cont: CheckedContinuation<T, Never>? = lock.withLock {
-                    defer { continuation = nil }
-                    return continuation
+            func attachTasks(scoreTask: Task<Void, Never>, timeoutTask: Task<Void, Never>) {
+                let cancelNow: Bool = lock.withLock {
+                    if cancelled || continuation == nil {
+                        return true
+                    }
+                    self.scoreTask = scoreTask
+                    self.timeoutTask = timeoutTask
+                    return false
                 }
-                cont?.resume(returning: value)
+                if cancelNow {
+                    scoreTask.cancel()
+                    timeoutTask.cancel()
+                }
+            }
+
+            func finish(with result: ScoreAttemptResult) {
+                let (cont, s, t): (CheckedContinuation<ScoreAttemptResult, Never>?, Task<Void, Never>?, Task<Void, Never>?) = lock.withLock {
+                    guard continuation != nil else {
+                        if pendingResult == nil { pendingResult = result }
+                        return (nil, nil, nil)
+                    }
+                    let cont = continuation
+                    continuation = nil
+                    let s = scoreTask
+                    let t = timeoutTask
+                    scoreTask = nil
+                    timeoutTask = nil
+                    return (cont, s, t)
+                }
+                s?.cancel()
+                t?.cancel()
+                cont?.resume(returning: result)
+            }
+
+            func cancel() {
+                let (cont, s, t): (CheckedContinuation<ScoreAttemptResult, Never>?, Task<Void, Never>?, Task<Void, Never>?) = lock.withLock {
+                    cancelled = true
+                    let cont = continuation
+                    continuation = nil
+                    let s = scoreTask
+                    let t = timeoutTask
+                    scoreTask = nil
+                    timeoutTask = nil
+                    return (cont, s, t)
+                }
+                s?.cancel()
+                t?.cancel()
+                cont?.resume(returning: .cancelled)
             }
         }
 
         // Do not use withTaskGroup here because a task group waits for synchronous, non-cancellable
-        // model inference to exit even after cancelAll(). Racing unstructured tasks returns at the
-        // deadline immediately and drops any late result.
-        return await withCheckedContinuation { continuation in
-            let gate = OnceResume(continuation)
-            let scoreTask = Task {
-                let result = try? await scorer.score(bundle: bundle, spec: spec)
-                gate.resume(returning: result)
+        // model inference to exit even after cancelAll(). Racing unstructured tasks with a
+        // cancellation handler returns immediately on deadline or cancellation, cancels any queued
+        // scorer call before performScore starts, and drops any late result from an in-flight pass.
+        let gate = ScoreAttemptGate()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard gate.attachContinuation(continuation) else { return }
+                let scoreTask = Task {
+                    do {
+                        let output = try await scorer.score(bundle: bundle, spec: spec)
+                        gate.finish(with: .scored(output))
+                    } catch is CancellationError {
+                        gate.finish(with: .cancelled)
+                    } catch {
+                        gate.finish(with: .failed(error.localizedDescription))
+                    }
+                }
+                let timeoutTask = Task {
+                    do {
+                        try await Task.sleep(for: remaining)
+                        gate.finish(with: .timedOut)
+                    } catch {
+                        return
+                    }
+                }
+                gate.attachTasks(scoreTask: scoreTask, timeoutTask: timeoutTask)
             }
-            let timeoutTask = Task {
-                try? await Task.sleep(for: remaining)
-                scoreTask.cancel()
-                gate.resume(returning: nil)
-            }
-            // Cancel the timer if scoring finishes first.
-            Task {
-                _ = await scoreTask.value
-                timeoutTask.cancel()
-            }
+        } onCancel: {
+            gate.cancel()
         }
     }
 
@@ -583,7 +792,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         }
         if preferences.placementSelection != lastPlacementSelection {
             lastPlacementSelection = preferences.placementSelection
-            cancelPlacement()
+            cancelModelPlacement()
             originalOutline.hide()
         }
         if preferences.placementSelection == .original || !preferences.showOriginalPlacementOutline {

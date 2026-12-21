@@ -389,7 +389,7 @@ final class PlacementModelManager: ObservableObject {
     }
 
     private func loadIntoMemory(_ spec: PlacementModelSpec) {
-        if loadedModelID == spec.id { return }
+        if loadedModelID == spec.id || isLoadingModelID == spec.id { return }
         loadTask?.cancel()
         let attemptID = UUID()
         loadAttemptID = attemptID
